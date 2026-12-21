@@ -91,7 +91,8 @@ Rules:
 6. Payment Method: Extract ABA, ACLEDA, Wing, KHQR, Pi Pay, Cash (សាច់ប្រាក់), Card, etc. if mentioned or shown on receipt (e.g. ABA Pay receipt -> "ABA"); otherwise "".
 7. Location: ALWAYS extract any shop, merchant, recipient, branch, market, street, district, or place name from text, voice, printed receipts, and ABA/ACLEDA/KHQR screenshots (e.g., "To: BROWN COFFEE BKK1" -> "BROWN COFFEE BKK1", "Paid to LUCKY EXPRESS" -> "LUCKY EXPRESS", "ចាក់សាំង PTT" -> "PTT", "ទិញបាយផ្សារថ្មី" -> "ផ្សារថ្មី"). If a receipt shows both shop name and address/branch, combine them concisely (e.g. "Tube Coffee - Tuol Kork"). Leave "" only if no merchant or place is mentioned or visible anywhere.
 8. Multiple items in one message (e.g. "កាហ្វេ 2.5$ និងបាយ 12000 រៀល") -> return multiple items in "transactions". If a receipt has many line items for one single purchase, combine into ONE total transaction with a concise description of the main items unless clearly separate receipts.
-9. If the input is NOT a transaction (e.g. greeting or unrelated image), set isTransaction=false, transactions=[], and explain politely in Khmer inside replyText.`;
+9. Bank transfer & QR payment screenshots (ABA, ACLEDA, Wing, KHQR/Bakong, Chip Mong, Sathapana, Canadia, TrueMoney, POS slips, handwritten bills, delivery/order receipts) ARE valid transactions (set isTransaction=true; default to "ចំណាយ" unless clearly incoming/received funds).
+10. If the input is truly NOT a transaction (e.g. greeting or completely unrelated photo), set isTransaction=false, transactions=[], and explain politely in Khmer inside replyText.`;
 }
 
 const STATIC_FALLBACK_MODELS = [
@@ -149,6 +150,18 @@ function isModelNotFoundError(err) {
   return msg.includes('404') || msg.includes('NOT_FOUND') || msg.includes('no longer available');
 }
 
+function parseGeminiJson(rawText) {
+  const cleaned = String(rawText || '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  if (!cleaned) {
+    throw new Error('Gemini returned empty JSON response');
+  }
+  return JSON.parse(cleaned);
+}
+
 function isRetryableGeminiError(err) {
   const msg = String(err?.message || err);
   return (
@@ -163,7 +176,8 @@ function isRetryableGeminiError(err) {
     msg.includes('high demand') ||
     msg.includes('fetch failed') ||
     msg.includes('timeout') ||
-    msg.includes('aborted')
+    msg.includes('aborted') ||
+    msg.includes('empty JSON response')
   );
 }
 
@@ -219,7 +233,7 @@ export class GeminiService {
     });
 
     const rawText = response.text || '';
-    const parsed = JSON.parse(rawText);
+    const parsed = parseGeminiJson(rawText);
     const defaultDate = getNowDateTimeString(this.timezone);
 
     const transactions = Array.isArray(parsed.transactions)
@@ -257,8 +271,11 @@ export class GeminiService {
   }
 
   async _tryGenerate(modelName, contents, genConfig) {
+    const hasInlineMedia =
+      Array.isArray(contents) && contents.some((part) => Boolean(part?.inlineData));
+    const defaultTimeout = hasInlineMedia ? 45000 : 20000;
     const modelConfig = {
-      httpOptions: { timeout: 15000 },
+      httpOptions: { timeout: defaultTimeout },
       ...genConfig,
     };
     if (modelName.startsWith('gemini-2.5-') && !modelConfig.thinkingConfig) {

@@ -20,10 +20,14 @@ export const config = {
     botToken: (process.env.TELEGRAM_BOT_TOKEN || '').trim(),
     mode: (process.env.TELEGRAM_MODE || 'auto').trim().toLowerCase(),
     webhookSecret: (process.env.TELEGRAM_WEBHOOK_SECRET || 'kh_finance_bot_secret').trim(),
-    allowedChatIds: allowedChatIdsRaw
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean),
+    allowedChatIds: [
+      ...new Set(
+        allowedChatIdsRaw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      ),
+    ],
   },
 
   gemini: {

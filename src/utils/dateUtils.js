@@ -153,6 +153,22 @@ export function isMonthlyReportDay(date = new Date(), timeZone = 'Asia/Phnom_Pen
   return Number(day) === targetDay;
 }
 
+export function isWithinScheduleWindow(
+  date = new Date(),
+  timeZone = 'Asia/Phnom_Penh',
+  targetHour = 16,
+  targetMinute = 0,
+  { earlyMinutes = 2, lateMinutes = 14 } = {}
+) {
+  const { hour, minute } = getDateParts(date, timeZone);
+  const currentTotal = Number(hour) * 60 + Number(minute);
+  const targetTotal = Number(targetHour) * 60 + Number(targetMinute);
+  let diff = currentTotal - targetTotal;
+  if (diff > 720) diff -= 1440;
+  if (diff < -720) diff += 1440;
+  return diff >= -earlyMinutes && diff <= lateMinutes;
+}
+
 export function getCurrentPayCycleKey(
   date = new Date(),
   timeZone = 'Asia/Phnom_Penh',

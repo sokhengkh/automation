@@ -16,6 +16,7 @@ import {
   isMonthlyReportDay,
   isWaterBillMonth,
   isWaterBillReminderWindow,
+  isWithinScheduleWindow,
 } from '../src/utils/dateUtils.js';
 import {
   isWaterBillTransaction,
@@ -28,7 +29,9 @@ import {
 } from '../src/utils/financeUtils.js';
 import { buildMonthlyExcelBuffer } from '../src/services/excelService.js';
 import { GeminiService, selectBestFlashModels } from '../src/services/geminiService.js';
+import { SchedulerService } from '../src/services/schedulerService.js';
 import { StorageService } from '../src/services/storageService.js';
+import { TelegramService, detectDocumentImageMime } from '../src/services/telegramService.js';
 import { createApp } from '../src/server.js';
 
 test('dateUtils: isLastDayOfMonth handles 28, 29 (leap), 30, and 31 day months in Asia/Phnom_Penh', () => {
@@ -318,4 +321,103 @@ test('paydayCycle: sends on day 27 and aggregates 28th prev month through 27th c
   assert.equal(isDateInRange('2026-12-27 15:59', decRange.startDate, decRange.endDate), true);
   assert.equal(isDateInRange('2026-11-27 23:59', decRange.startDate, decRange.endDate), false);
   assert.equal(isDateInRange('2026-12-28 08:00', decRange.startDate, decRange.endDate), false);
+
+  // 16:00 ICT == 09:00 UTC
+  assert.equal(isWithinScheduleWindow(new Date('2026-12-27T09:00:00Z'), 'Asia/Phnom_Penh', 16, 0), true);
+  assert.equal(isWithinScheduleWindow(new Date('2026-12-27T09:10:00Z'), 'Asia/Phnom_Penh', 16, 0), true);
+  assert.equal(isWithinScheduleWindow(new Date('2026-12-27T09:30:00Z'), 'Asia/Phnom_Penh', 16, 0), false);
+});
+
+test('telegramService: deduplicates retried update_id, blocks duplicate /report taps, and detects image documents', async () => {
+  assert.equal(detectDocumentImageMime({ mime_type: 'image/png', file_name: 'slip.png' }), 'image/png');
+  assert.equal(
+    detectDocumentImageMime({ mime_type: 'application/octet-stream', file_name: 'ABA_Receipt.JPG' }),
+    'image/jpeg'
+  );
+  assert.equal(detectDocumentImageMime({ mime_type: '', file_name: 'photo.heic' }), 'image/heic');
+  assert.equal(detectDocumentImageMime({ mime_type: 'application/pdf', file_name: 'statement.pdf' }), '');
+
+  const tg = new TelegramService();
+  let reportSendCalls = 0;
+  tg.isChatAllowed = async () => true;
+  tg.sendChatAction = async () => {};
+  tg.sendMonthlyReportToChat = async () => {
+    reportSendCalls += 1;
+    await new Promise((r) => setTimeout(r, 30));
+    return { filename: 'Finance_Report_2026-12.xlsx', count: 1 };
+  };
+
+  // Retried webhook with identical update_id must only execute once
+  const update = {
+    update_id: 999001,
+    message: { chat: { id: 5947328123 }, text: '/report 2026-12' },
+  };
+  await Promise.all([tg.enqueueUpdate(update), tg.enqueueUpdate(update)]);
+  await tg.waitForIdle();
+  assert.equal(reportSendCalls, 1);
+
+  // Immediate second /report tap with a different update_id within 8s cooldown is also suppressed
+  const secondTap = {
+    update_id: 999002,
+    message: { chat: { id: 5947328123 }, text: '/report 2026-12' },
+  };
+  await tg.enqueueUpdate(secondTap);
+  await tg.waitForIdle();
+  assert.equal(reportSendCalls, 1);
+});
+
+test('schedulerService: prevents duplicate monthly reports under concurrent cron triggers and partial chat failures', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kh-sched-test-'));
+  const store = new StorageService({
+    transactionsFile: path.join(tmpDir, 'transactions.json'),
+    botStateFile: path.join(tmpDir, 'bot-state.json'),
+  });
+
+  const sentLog = [];
+  let failSecondChatOnce = true;
+  const mockTelegram = {
+    async getTargetReportChatIds() {
+      return ['111', '222', '111'];
+    },
+    async sendMonthlyReportToChat(chatId, monthKey) {
+      await new Promise((r) => setTimeout(r, 40));
+      if (chatId === '222' && failSecondChatOnce) {
+        failSecondChatOnce = false;
+        throw new Error('Temporary network error for 222');
+      }
+      sentLog.push(`${chatId}:${monthKey}`);
+      return { filename: `Finance_Report_${monthKey}.xlsx`, count: 2 };
+    },
+  };
+
+  const scheduler = new SchedulerService({
+    storage: store,
+    telegram: mockTelegram,
+    scheduleConfig: { day: 27, cycleStartDay: 28, hour: 16, minute: 0 },
+    remindersConfig: { waterBill: { enabled: false } },
+    timezone: 'Asia/Phnom_Penh',
+  });
+
+  // 1) Outside 16:00 schedule window on day 27 -> skipped
+  const outsideRes = await scheduler.runMonthlyCheck({
+    now: new Date('2026-12-27T11:00:00Z'), // 18:00 ICT
+  });
+  assert.equal(outsideRes.skipped, true);
+  assert.equal(sentLog.length, 0);
+
+  // 2) Concurrent triggers at 16:00 ICT (simulating node-cron + cron-job.org firing together):
+  //    First run sends to 111 and fails once on 222; second concurrent run retries ONLY 222 (never duplicating 111!)
+  const reportTime = new Date('2026-12-27T09:01:00Z'); // 16:01 ICT
+  const [resA, resB, resC] = await Promise.all([
+    scheduler.runMonthlyCheck({ now: reportTime }),
+    scheduler.runMonthlyCheck({ now: reportTime }),
+    scheduler.runMonthlyCheck({ now: reportTime }),
+  ]);
+
+  assert.deepEqual(sentLog, ['111:2026-12', '222:2026-12']);
+  assert.equal(resA.skipped, false);
+  assert.equal(resB.skipped, false);
+  assert.equal(resC.skipped, true);
+
+  await fs.rm(tmpDir, { recursive: true, force: true });
 });

@@ -240,6 +240,21 @@ export class StorageService {
     return Boolean(state.lastMonthlyReportSent[monthKey]);
   }
 
+  async markMonthlyReportSentForChat(monthKey, chatId) {
+    const key = `${monthKey}:${String(chatId)}`;
+    return this._enqueue(async () => {
+      const state = await this.getState();
+      state.lastMonthlyReportSent[key] = new Date().toISOString();
+      await writeJsonFile(this.botStateFile, state);
+    });
+  }
+
+  async wasMonthlyReportSentForChat(monthKey, chatId) {
+    const state = await this.getState();
+    const key = `${monthKey}:${String(chatId)}`;
+    return Boolean(state.lastMonthlyReportSent[monthKey] || state.lastMonthlyReportSent[key]);
+  }
+
   async getWaterBillAnchorMonth(fallbackMonth) {
     const state = await this.getState();
     return state.waterBill.anchorMonth || fallbackMonth;
@@ -278,6 +293,23 @@ export class StorageService {
   async wasWaterBillRemindedToday(dateKey) {
     const state = await this.getState();
     return Boolean(state.waterBill.lastRemindedDate[dateKey]);
+  }
+
+  async markWaterBillRemindedForChat(dateKey, chatId) {
+    const key = `${dateKey}:${String(chatId)}`;
+    return this._enqueue(async () => {
+      const state = await this.getState();
+      state.waterBill.lastRemindedDate[key] = new Date().toISOString();
+      await writeJsonFile(this.botStateFile, state);
+    });
+  }
+
+  async wasWaterBillRemindedTodayForChat(dateKey, chatId) {
+    const state = await this.getState();
+    const key = `${dateKey}:${String(chatId)}`;
+    return Boolean(
+      state.waterBill.lastRemindedDate[dateKey] || state.waterBill.lastRemindedDate[key]
+    );
   }
 }
 

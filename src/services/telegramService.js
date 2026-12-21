@@ -25,6 +25,30 @@ function escapeHtml(text) {
     .replace(/>/g, '&gt;');
 }
 
+const IMAGE_EXT_TO_MIME = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.heic': 'image/heic',
+  '.heif': 'image/heif',
+};
+
+function inferImageMimeFromPath(fileNameOrPath = '', fallback = '') {
+  const lower = String(fileNameOrPath || '').trim().toLowerCase();
+  for (const [ext, mime] of Object.entries(IMAGE_EXT_TO_MIME)) {
+    if (lower.endsWith(ext)) return mime;
+  }
+  return fallback;
+}
+
+export function detectDocumentImageMime(doc) {
+  if (!doc) return '';
+  const rawMime = String(doc.mime_type || '').trim().toLowerCase();
+  if (rawMime.startsWith('image/')) return rawMime;
+  return inferImageMimeFromPath(doc.file_name, '');
+}
+
 export class TelegramService {
   constructor() {
     this.token = config.telegram.botToken;
@@ -33,6 +57,40 @@ export class TelegramService {
     this.pollingActive = false;
     this.pollingOffset = 0;
     this.botInfo = null;
+    this._seenUpdateIds = new Map();
+    this._updateQueue = Promise.resolve();
+    this._inFlightManualReports = new Set();
+    this._recentManualReports = new Map();
+  }
+
+  isDuplicateUpdate(update) {
+    const updateId = update?.update_id;
+    if (updateId === undefined || updateId === null) return false;
+    const key = String(updateId);
+    if (this._seenUpdateIds.has(key)) {
+      return true;
+    }
+    this._seenUpdateIds.set(key, Date.now());
+    if (this._seenUpdateIds.size > 1000) {
+      const oldestKey = this._seenUpdateIds.keys().next().value;
+      this._seenUpdateIds.delete(oldestKey);
+    }
+    return false;
+  }
+
+  enqueueUpdate(update) {
+    const task = this._updateQueue.then(
+      () => this.handleUpdate(update),
+      () => this.handleUpdate(update)
+    );
+    this._updateQueue = task.catch((err) => {
+      console.error('[TelegramQueueError]', err);
+    });
+    return task;
+  }
+
+  async waitForIdle() {
+    await this._updateQueue;
   }
 
   isConfigured() {
@@ -148,10 +206,10 @@ export class TelegramService {
 
   async getTargetReportChatIds() {
     if (config.telegram.allowedChatIds.length > 0) {
-      return config.telegram.allowedChatIds;
+      return [...new Set(config.telegram.allowedChatIds.map(String))];
     }
     const state = await storageService.getState();
-    return state.ownerChatIds;
+    return [...new Set((state.ownerChatIds || []).map(String))];
   }
 
   async sendMonthlyReportToChat(
@@ -340,11 +398,22 @@ export class TelegramService {
     }
 
     if (cmd === '/report') {
-      await this.sendChatAction(chatId, 'upload_document');
       const monthKey = /^\d{4}-\d{2}$/.test(argRaw || '')
         ? argRaw
         : getCurrentPayCycleKey(new Date(), config.timezone, config.schedule.cycleStartDay);
-      await this.sendMonthlyReportToChat(chatId, monthKey);
+      const reportKey = `${chatId}:${monthKey}`;
+      const lastSentAt = this._recentManualReports.get(reportKey) || 0;
+      if (this._inFlightManualReports.has(reportKey) || Date.now() - lastSentAt < 8000) {
+        return;
+      }
+      this._inFlightManualReports.add(reportKey);
+      try {
+        await this.sendChatAction(chatId, 'upload_document');
+        await this.sendMonthlyReportToChat(chatId, monthKey);
+        this._recentManualReports.set(reportKey, Date.now());
+      } finally {
+        this._inFlightManualReports.delete(reportKey);
+      }
       return;
     }
 
@@ -535,6 +604,11 @@ export class TelegramService {
   }
 
   async handleUpdate(update) {
+    if (this.isDuplicateUpdate(update)) {
+      console.log(`[Telegram] Skipping duplicate update_id=${update.update_id}`);
+      return { duplicate: true };
+    }
+
     if (update?.callback_query) {
       await this.handleCallbackQuery(update.callback_query);
       return;
@@ -582,24 +656,27 @@ export class TelegramService {
       if (Array.isArray(message.photo) && message.photo.length > 0) {
         void this.sendChatAction(chatId, 'typing');
         const largest = message.photo[message.photo.length - 1];
-        const { buffer } = await this.downloadFile(largest.file_id);
+        const { buffer, filePath } = await this.downloadFile(largest.file_id);
+        const mimeType = inferImageMimeFromPath(filePath, 'image/jpeg');
         const parsed = await geminiService.parseInput({
           text: message.caption || '',
           mediaBuffer: buffer,
-          mimeType: 'image/jpeg',
+          mimeType,
           defaultLocation,
         });
         await this.saveAndConfirmTransactions(chatId, parsed, 'photo');
         return;
       }
 
-      if (message.document && String(message.document.mime_type || '').startsWith('image/')) {
+      const docImageMime = detectDocumentImageMime(message.document);
+      if (message.document && docImageMime) {
         void this.sendChatAction(chatId, 'typing');
-        const { buffer } = await this.downloadFile(message.document.file_id);
+        const { buffer, filePath } = await this.downloadFile(message.document.file_id);
+        const mimeType = inferImageMimeFromPath(filePath, docImageMime);
         const parsed = await geminiService.parseInput({
           text: message.caption || '',
           mediaBuffer: buffer,
-          mimeType: message.document.mime_type,
+          mimeType,
           defaultLocation,
         });
         await this.saveAndConfirmTransactions(chatId, parsed, 'photo_document');
