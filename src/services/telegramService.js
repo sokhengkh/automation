@@ -6,7 +6,6 @@ import {
   getNextWaterBillMonth,
   getPayCycleRange,
   getTodayDateString,
-  parseMonthKey,
 } from '../utils/dateUtils.js';
 import {
   formatMoney,
@@ -257,57 +256,31 @@ export class TelegramService {
     const msg = [
       `💧 <b>រំលឹកបង់វិក្កយបត្រទឹក (${escapeHtml(formatMonthLabelKhmer(monthKey))})</b>`,
       ``,
-      `ដល់វដ្តបង់វិក្កយបត្រទឹក (២ ខែម្តង · ថ្ងៃទី 16-18) ហើយ!`,
-      `បើអ្នកបានបង់រួច សូមផ្ញើ <b>រូបវិក្កយបត្រ ABA/ACLEDA</b> ឬវាយចំនួនទឹកប្រាក់ (ឧ. <i>"បង់ថ្លៃទឹក 25000 រៀល ABA"</i>) ដើម្បីកត់ចូល Google Sheet ហើយឈប់រំលឹកដោយស្វ័យប្រវត្តិ។`,
+      `ដល់វដ្តបង់វិក្កយបត្រទឹកហើយ (រៀងរាល់ ២ ខែម្តង · ថ្ងៃទី 16–18)។`,
+      `ពេលបង់រួច សូមផ្ញើរូបវិក្កយបត្រ ឬកត់ចំណាយថ្លៃទឹកចូលទីនេះ ប្រព័ន្ធនឹងឈប់រំលឹកដោយស្វ័យប្រវត្តិ។`,
     ].join('\n');
 
-    await this.sendMessage(chatId, msg, {
-      reply_markup: {
-        inline_keyboard: [
-          [
-            { text: '✅ របៀបកត់ត្រា', callback_data: 'wb:paid_prompt' },
-            { text: '⏭ ឈប់រំលឹកខែនេះ', callback_data: `wb:snooze:${monthKey}` },
-          ],
-        ],
-      },
-    });
+    await this.sendMessage(chatId, msg);
   }
 
   async sendWaterBillStatusToChat(chatId) {
     const wbCfg = config.reminders.waterBill;
-    const anchorMonth = await storageService.getWaterBillAnchorMonth(wbCfg.anchorMonth);
+    const anchorMonth = wbCfg.anchorMonth;
     const nextMonth = getNextWaterBillMonth(new Date(), config.timezone, anchorMonth, wbCfg.endDay);
     const currentMonth = getCurrentMonthKey(config.timezone);
-    const snoozed = await storageService.isWaterBillSnoozed(nextMonth);
     const { transactions } = await sheetsService.getTransactionsForMonth(currentMonth);
     const paidThisMonth = transactions.some(isWaterBillTransaction);
     const hh = String(wbCfg.hour).padStart(2, '0');
     const mm = String(wbCfg.minute).padStart(2, '0');
 
     const msg = [
-      `💧 <b>ការរំលឹកបង់វិក្កយបត្រទឹក (២ ខែម្តង)</b>`,
+      `💧 <b>ការរំលឹកបង់វិក្កយបត្រទឹកស្វ័យប្រវត្តិ (២ ខែម្តង)</b>`,
       `- ថ្ងៃរំលឹក: <b>ថ្ងៃទី ${wbCfg.startDay} ដល់ ${wbCfg.endDay}</b> (ម៉ោង ${hh}:${mm})`,
-      `- ខែបន្ទាប់: <b>${escapeHtml(formatMonthLabelKhmer(nextMonth))}</b>`,
-      `- វដ្តគោល (Anchor): <code>${escapeHtml(anchorMonth)}</code>`,
-      `- ស្ថានភាពខែនេះ: ${paidThisMonth ? '✅ បង់រួចហើយ' : snoozed ? '⏭ បានផ្អាកខែនេះ' : '⏳ រង់ចាំបង់តាមវដ្ត'}`,
-      ``,
-      `<i>អាចវាយ /waterbill YYYY-MM (ឧ. /waterbill 2027-01) ឬចុចប៊ូតុងខាងក្រោមដើម្បីប្តូរវដ្ត។</i>`,
+      `- ខែរំលឹកបន្ទាប់: <b>${escapeHtml(formatMonthLabelKhmer(nextMonth))}</b>`,
+      `- ស្ថានភាពខែនេះ: ${paidThisMonth ? '✅ បានបង់រួចហើយ' : '⏳ រំលឹកស្វ័យប្រវត្តិតាមវដ្ត'}`,
     ].join('\n');
 
-    await this.sendMessage(chatId, msg, {
-      reply_markup: {
-        inline_keyboard: [
-          [
-            { text: '📅 ខែគូ (ធ្នូ, កុម្ភៈ, មេសា...)', callback_data: 'wb:cycle:2026-12' },
-            { text: '📅 ខែសេស (មករា, មីនា, ឧសភា...)', callback_data: 'wb:cycle:2027-01' },
-          ],
-          [
-            { text: '🔔 សាកផ្ញើសាររំលឹកឥឡូវ', callback_data: `wb:test:${nextMonth}` },
-            { text: '⏭ ឈប់រំលឹកខែបន្ទាប់', callback_data: `wb:snooze:${nextMonth}` },
-          ],
-        ],
-      },
-    });
+    await this.sendMessage(chatId, msg);
   }
 
   async handleCommand(chatId, text) {
@@ -318,7 +291,7 @@ export class TelegramService {
       await storageService.registerOwnerChatId(chatId);
       const replyMarkup = {
         keyboard: [
-          [{ text: '/summary' }, { text: '/report' }, { text: '/waterbill' }],
+          [{ text: '/summary' }, { text: '/report' }],
         ],
         resize_keyboard: true,
       };
@@ -338,7 +311,6 @@ export class TelegramService {
         `- /report 2026-12 : ទាញយក Excel វដ្តជាក់លាក់ (2026-11-28 → 2026-12-27)`,
         `- /undo : លុបកំណត់ត្រាចុងក្រោយ`,
         `- /sync : រុញទិន្នន័យដែលមិនទាន់ចូល Google Sheet`,
-        `- /waterbill : កំណត់ និងមើលការរំលឹកវិក្កយបត្រទឹក (២ ខែម្តង ថ្ងៃ 16-18)`,
         `- /myid : មើល Chat ID របស់អ្នក (<code>${escapeHtml(chatId)}</code>)`,
       ].join('\n');
 
@@ -444,16 +416,6 @@ export class TelegramService {
     }
 
     if (cmd === '/waterbill') {
-      if (argRaw === 'test') {
-        const anchor = await storageService.getWaterBillAnchorMonth(config.reminders.waterBill.anchorMonth);
-        const nextMonth = getNextWaterBillMonth(new Date(), config.timezone, anchor, config.reminders.waterBill.endDay);
-        await this.sendWaterBillReminderToChat(chatId, nextMonth);
-        return;
-      }
-      if (parseMonthKey(argRaw)) {
-        await storageService.setWaterBillAnchorMonth(argRaw);
-        await this.sendMessage(chatId, `✅ បានប្តូរវដ្តរំលឹកវិក្កយបត្រទឹក ២ ខែម្តង ចាប់ពីខែ <b>${escapeHtml(argRaw)}</b>!`);
-      }
       await this.sendWaterBillStatusToChat(chatId);
       return;
     }
@@ -462,54 +424,8 @@ export class TelegramService {
   }
 
   async handleCallbackQuery(callbackQuery) {
-    const chatId = callbackQuery?.message?.chat?.id;
-    const messageId = callbackQuery?.message?.message_id;
-    const data = String(callbackQuery?.data || '');
-    if (!chatId) return;
-
-    const allowed = await this.isChatAllowed(chatId);
-    if (!allowed) {
-      await this.answerCallbackQuery(callbackQuery.id, 'Unauthorized');
-      return;
-    }
-
-    if (data === 'wb:paid_prompt') {
-      await this.answerCallbackQuery(callbackQuery.id, 'ផ្ញើវិក្កយបត្រឬចំនួនទឹកប្រាក់មក Bot!');
-      await this.sendMessage(
-        chatId,
-        '💧 សូមផ្ញើ <b>រូបវិក្កយបត្រ ABA/ACLEDA</b> ឬវាយ/និយាយប្រាប់ (ឧ. <i>"បង់ថ្លៃទឹក 25000 រៀល ABA"</i>) ដើម្បីកត់ចូល Google Sheet។ ពេលកត់រួច ប្រព័ន្ធនឹងឈប់រំលឹកខែនេះដោយស្វ័យប្រវត្តិ!'
-      );
-      return;
-    }
-
-    if (data.startsWith('wb:snooze:')) {
-      const monthKey = data.slice('wb:snooze:'.length);
-      await storageService.snoozeWaterBillMonth(monthKey);
-      await this.answerCallbackQuery(callbackQuery.id, `បានឈប់រំលឹកខែ ${monthKey}`);
-      if (messageId) {
-        await this.editMessageText(
-          chatId,
-          messageId,
-          `✅ បានឈប់រំលឹកវិក្កយបត្រទឹកសម្រាប់ខែ <b>${escapeHtml(monthKey)}</b> រួចរាល់!`
-        ).catch(() => {});
-      }
-      return;
-    }
-
-    if (data.startsWith('wb:cycle:')) {
-      const anchor = data.slice('wb:cycle:'.length);
-      if (parseMonthKey(anchor)) {
-        await storageService.setWaterBillAnchorMonth(anchor);
-        await this.answerCallbackQuery(callbackQuery.id, `ប្តូរវដ្តទៅ ${anchor}`);
-        await this.sendWaterBillStatusToChat(chatId);
-      }
-      return;
-    }
-
-    if (data.startsWith('wb:test:')) {
-      const monthKey = data.slice('wb:test:'.length) || getCurrentMonthKey(config.timezone);
-      await this.answerCallbackQuery(callbackQuery.id, 'កំពុងផ្ញើសាររំលឹកសាកល្បង...');
-      await this.sendWaterBillReminderToChat(chatId, monthKey);
+    if (callbackQuery?.id) {
+      await this.answerCallbackQuery(callbackQuery.id);
     }
   }
 

@@ -134,7 +134,7 @@ export class SchedulerService {
         return { skipped: true, reason: 'Water bill reminder disabled' };
       }
 
-      const anchorMonth = await this.storage.getWaterBillAnchorMonth(wbCfg.anchorMonth);
+      const anchorMonth = wbCfg.anchorMonth;
       const windowInfo = isWaterBillReminderWindow(
         now,
         this.timezone,
@@ -158,10 +158,6 @@ export class SchedulerService {
           skipped: true,
           reason: `Outside scheduled reminder window (${String(wbCfg.hour).padStart(2, '0')}:${String(wbCfg.minute).padStart(2, '0')})`,
         };
-      }
-
-      if (!force && (await this.storage.isWaterBillSnoozed(windowInfo.monthKey))) {
-        return { skipped: true, reason: `Water bill snoozed for ${windowInfo.monthKey}` };
       }
 
       if (!force && (await this.storage.wasWaterBillRemindedToday(windowInfo.dateKey))) {

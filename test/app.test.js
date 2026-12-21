@@ -267,7 +267,7 @@ test('geminiService: auto-discovers and caches live Flash model when older model
   assert.deepEqual(calls, ['gemini-9.0-flash-lite']);
 });
 
-test('waterBill: detects bi-monthly days 16-18 window and matches water utility transactions accurately', () => {
+test('waterBill: detects bi-monthly days 16-18 window and matches water utility transactions accurately', async () => {
   assert.equal(isWaterBillMonth('2026-12', '2026-12'), true);
   assert.equal(isWaterBillMonth('2027-01', '2026-12'), false);
   assert.equal(isWaterBillMonth('2027-02', '2026-12'), true);
@@ -298,6 +298,19 @@ test('waterBill: detects bi-monthly days 16-18 window and matches water utility 
 
   assert.equal(isWaterBillTransaction({ description: 'បង់វិក្កយបត្រទឹក PPWSA', categories: 'Bills & Utilities' }), true);
   assert.equal(isWaterBillTransaction({ description: 'ទិញទឹកសុទ្ធ ២ដប', categories: 'Food & Drink' }), false);
+
+  // Water bill reminder message must be plain text alert with no inline button clutter
+  const tg = new TelegramService();
+  let capturedExtra = null;
+  let capturedText = '';
+  tg.sendMessage = async (_chatId, text, extra = {}) => {
+    capturedText = text;
+    capturedExtra = extra;
+    return { message_id: 1 };
+  };
+  await tg.sendWaterBillReminderToChat('5947328123', '2027-01');
+  assert.match(capturedText, /រំលឹកបង់វិក្កយបត្រទឹក/);
+  assert.equal(capturedExtra.reply_markup, undefined);
 });
 
 test('paydayCycle: sends on day 27 and aggregates 28th prev month through 27th current month', () => {
