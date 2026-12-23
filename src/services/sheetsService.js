@@ -1,5 +1,4 @@
 import fs from 'node:fs/promises';
-import { google } from 'googleapis';
 import { config } from '../config.js';
 import { extractMonthKey, isDateInRange } from '../utils/dateUtils.js';
 import { fromSheetRow, SHEET_HEADERS, toSheetRow } from '../utils/financeUtils.js';
@@ -27,6 +26,7 @@ export class SheetsService {
 
   async _getGoogleSheetsClient() {
     if (this._sheetsClient) return this._sheetsClient;
+    const { google } = await import('googleapis');
     const auth = new google.auth.GoogleAuth({
       keyFile: config.googleSheet.serviceAccountPath,
       scopes: ['https://www.googleapis.com/auth/spreadsheets'],

@@ -379,6 +379,67 @@ test('telegramService: deduplicates retried update_id, blocks duplicate /report 
   assert.equal(reportSendCalls, 1);
 });
 
+test('telegramService: startWebhook drains stuck pending updates after Render cold-start 502 and re-arms webhook', async () => {
+  const tg = new TelegramService();
+  const apiCalls = [];
+  const handledTexts = [];
+
+  const queuedUpdates = [
+    { update_id: 501, message: { chat: { id: 1860509276 }, text: 'កាហ្វេ 5000៛ ABA' } },
+    { update_id: 502, message: { chat: { id: 1860509276 }, text: 'បាយ 12000៛' } },
+  ];
+
+  tg.apiCall = async (method, body = null) => {
+    apiCalls.push({ method, body });
+    if (method === 'getWebhookInfo') {
+      return {
+        url: 'https://khmer-finance-telegram-bot.onrender.com/webhook/telegram',
+        pending_update_count: 2,
+        last_error_date: Math.floor(Date.now() / 1000) - 10,
+        last_error_message: 'Wrong response from the webhook: 502 Bad Gateway',
+      };
+    }
+    if (method === 'deleteWebhook') {
+      return true;
+    }
+    if (method === 'getUpdates') {
+      const offset = Number(body?.offset || 0);
+      return queuedUpdates.filter((u) => u.update_id >= offset);
+    }
+    if (method === 'setWebhook') {
+      return true;
+    }
+    throw new Error(`Unexpected method: ${method}`);
+  };
+
+  tg.handleUpdate = async (update) => {
+    if (tg.isDuplicateUpdate(update)) return { duplicate: true };
+    handledTexts.push(update.message.text);
+  };
+
+  await tg.startWebhook('https://khmer-finance-telegram-bot.onrender.com', {
+    schedulePostBootCheck: false,
+  });
+  await tg.waitForIdle();
+  tg.stop();
+
+  assert.deepEqual(
+    apiCalls.map((c) => c.method),
+    ['getWebhookInfo', 'deleteWebhook', 'getUpdates', 'getUpdates', 'setWebhook']
+  );
+  assert.equal(apiCalls[3].body.offset, 503);
+  assert.equal(
+    apiCalls[4].body.url,
+    'https://khmer-finance-telegram-bot.onrender.com/webhook/telegram'
+  );
+  assert.deepEqual(handledTexts, ['កាហ្វេ 5000៛ ABA', 'បាយ 12000៛']);
+
+  // Duplicate delivery of an already-recovered update_id is safely ignored
+  await tg.enqueueUpdate(queuedUpdates[0]);
+  await tg.waitForIdle();
+  assert.equal(handledTexts.length, 2);
+});
+
 test('schedulerService: prevents duplicate monthly reports under concurrent cron triggers and partial chat failures', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kh-sched-test-'));
   const store = new StorageService({

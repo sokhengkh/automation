@@ -60,6 +60,14 @@ export class TelegramService {
     this._updateQueue = Promise.resolve();
     this._inFlightManualReports = new Set();
     this._recentManualReports = new Map();
+    this._postBootTimer = null;
+  }
+
+  _clearPostBootTimer() {
+    if (this._postBootTimer) {
+      clearTimeout(this._postBootTimer);
+      this._postBootTimer = null;
+    }
   }
 
   isDuplicateUpdate(update) {
@@ -622,18 +630,105 @@ export class TelegramService {
     }
   }
 
-  async startWebhook(publicHttpsUrl) {
-    const cleanBase = publicHttpsUrl.replace(/\/+$/, '');
-    const webhookUrl = `${cleanBase}/webhook/telegram`;
+  async _setWebhookConfig(webhookUrl) {
     await this.apiCall('setWebhook', {
       url: webhookUrl,
       secret_token: config.telegram.webhookSecret,
       allowed_updates: ['message', 'edited_message', 'callback_query'],
     });
+  }
+
+  async recoverPendingWebhookUpdates(webhookUrl) {
+    let info = null;
+    try {
+      info = await this.apiCall('getWebhookInfo');
+    } catch (err) {
+      console.warn('[Telegram] Could not inspect webhook info:', err.message);
+      await this._setWebhookConfig(webhookUrl);
+      return 0;
+    }
+
+    const pendingCount = Number(info?.pending_update_count || 0);
+    if (pendingCount <= 0) {
+      await this._setWebhookConfig(webhookUrl);
+      return 0;
+    }
+
+    console.log(
+      `[Telegram] Found ${pendingCount} pending webhook update(s)${
+        info?.last_error_message ? ` (last error: ${info.last_error_message})` : ''
+      }; draining immediately...`
+    );
+
+    const recovered = [];
+    try {
+      await this.apiCall('deleteWebhook', { drop_pending_updates: false });
+      let offset = 0;
+      for (let batchIdx = 0; batchIdx < 20; batchIdx += 1) {
+        const params = {
+          limit: 100,
+          timeout: 0,
+          allowed_updates: ['message', 'edited_message', 'callback_query'],
+        };
+        if (offset > 0) {
+          params.offset = offset;
+        }
+        const batch = await this.apiCall('getUpdates', params);
+        if (!Array.isArray(batch) || batch.length === 0) {
+          break;
+        }
+        for (const upd of batch) {
+          recovered.push(upd);
+          if (typeof upd?.update_id === 'number') {
+            offset = Math.max(offset, upd.update_id + 1);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[Telegram] Error while draining pending updates:', err.message);
+    } finally {
+      await this._setWebhookConfig(webhookUrl);
+    }
+
+    for (const upd of recovered) {
+      void this.enqueueUpdate(upd);
+    }
+
+    if (recovered.length > 0) {
+      console.log(`[Telegram] Enqueued ${recovered.length} recovered update(s) after startup.`);
+    }
+    return recovered.length;
+  }
+
+  async startWebhook(publicHttpsUrl, { schedulePostBootCheck = true } = {}) {
+    const cleanBase = publicHttpsUrl.replace(/\/+$/, '');
+    const webhookUrl = `${cleanBase}/webhook/telegram`;
+    await this.recoverPendingWebhookUpdates(webhookUrl);
     this.mode = 'webhook';
     this.webhookUrl = webhookUrl;
     this.pollingActive = false;
     console.log(`[Telegram] Webhook active: ${webhookUrl}`);
+
+    if (schedulePostBootCheck) {
+      this._clearPostBootTimer();
+      this._postBootTimer = setTimeout(async () => {
+        this._postBootTimer = null;
+        if (this.mode !== 'webhook' || this.webhookUrl !== webhookUrl) return;
+        try {
+          const info = await this.apiCall('getWebhookInfo');
+          const pending = Number(info?.pending_update_count || 0);
+          const recentErrAge = Date.now() / 1000 - Number(info?.last_error_date || 0);
+          if (pending > 0 && info?.last_error_date && recentErrAge < 120) {
+            await this.recoverPendingWebhookUpdates(webhookUrl);
+          }
+        } catch (err) {
+          console.warn('[Telegram] Post-boot webhook check failed:', err.message);
+        }
+      }, 15000);
+      if (typeof this._postBootTimer.unref === 'function') {
+        this._postBootTimer.unref();
+      }
+    }
   }
 
   async startPolling() {
@@ -694,6 +789,7 @@ export class TelegramService {
 
   stop() {
     this.pollingActive = false;
+    this._clearPostBootTimer();
   }
 }
 

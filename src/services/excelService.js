@@ -1,6 +1,5 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import ExcelJS from 'exceljs';
 import { config } from '../config.js';
 import { formatMonthLabelKhmer, getNowDateTimeString } from '../utils/dateUtils.js';
 import { SHEET_HEADERS, summarizeTransactions } from '../utils/financeUtils.js';
@@ -122,6 +121,8 @@ export async function buildMonthlyExcelBuffer(
   transactions,
   { monthKey, periodLabel = '', timezone = config.timezone } = {}
 ) {
+  const excelMod = await import('exceljs');
+  const ExcelJS = excelMod.default || excelMod;
   const workbook = new ExcelJS.Workbook();
   workbook.creator = 'Telegram Finance AI Assistant';
   workbook.created = new Date();
