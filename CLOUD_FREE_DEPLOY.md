@@ -1,61 +1,32 @@
-# វិធីដាក់កម្មវិធីលើ Cloud ដោយមិនអស់លុយ ($0/ខែ, មិនបាច់ប្រើកាត Visa/MasterCard)
+# ប្រព័ន្ធដំណើរការលើ Cloudflare Workers + D1 SQLite ($0/ខែ, មិនចេះ Sleep 24/7)
 
-ប្រព័ន្ធនេះត្រូវបានកែសម្រួលឱ្យអាច Deploy លើ **Render (Free Plan)** + **cron-job.org (Free)** ដោយមិនចាំបាច់បើកកុំព្យូទ័រ និងមិនចាំបាច់ប្រើ `ngrok` ឡើយ។
+ប្រព័ន្ធនេះត្រូវបានដំឡើង និងដំណើរការជាផ្លូវការលើ **Cloudflare Workers + Cloudflare D1 (SQLite Database)** ដែលភ្ញាក់ទទួលសារក្នុងល្បឿន **~4ms** គ្រប់ពេលវេលា 24/7 ដោយគ្មានបញ្ហា Server ដេកលក់ (`502 Bad Gateway`) និងមិនបាច់ប្រើកាតធនាគារឡើយ។
 
 ---
 
-## ជំហានទី ១ — Upload កូដទៅ GitHub (Private Repository)
-> ⚠️ **សំខាន់បំផុត៖** File `.gitignore` បានការពារមិនឱ្យ Upload `.env` ទៅ GitHub រួចហើយ — កុំលុប `.gitignore` ចោល និងគួរបង្កើត Repo ជា **Private** ដើម្បីសុវត្ថិភាព។
+## ព័ត៌មានប្រព័ន្ធ Live បច្ចុប្បន្ន
+- **Web Dashboard & API URL:** `https://khmer-finance-telegram-bot.mongkul-edu-kh.workers.dev`
+- **Telegram Webhook URL:** `https://khmer-finance-telegram-bot.mongkul-edu-kh.workers.dev/webhook/telegram`
+- **Cloudflare D1 Database:** `khmer-finance-db` (`7137ab7b-ad72-45db-9dc0-d49914257aa5`, តំបន់ APAC)
+- **US-Pinned Durable Object Relay:** `GeminiUsRelay` (បញ្ជូនសំណើ AI តាមតំបន់អាមេរិកខាងលិច `wnam` ដោយស្វ័យប្រវត្តិ ដើម្បីកុំឱ្យជាប់ Geo-block របស់ Gemini API)
+- **Cron Triggers ស្វ័យប្រវត្តិលើ Cloudflare:**
+  1. `*/2 * * * *` (រៀងរាល់ 2 នាទីម្តង) — ឆែក Queue សារដែលរង់ចាំ Retry ក្នុង D1 និង Sync ទិន្នន័យដែលនៅសល់ចូល Google Sheet
+  2. `0 9 * * *` (`16:00` ម៉ោងភ្នំពេញ) — ផ្ញើរបាយការណ៍ Excel ២ Sheets ដោយស្វ័យប្រវត្តិនៅថ្ងៃទី 27 (វដ្តថ្ងៃ 28 ខែមុន → 27 ខែនេះ)
+  3. `0 2 * * *` (`09:00` ម៉ោងភ្នំពេញ) — រំលឹកបង់វិក្កយបត្រទឹករៀងរាល់ 2 ខែម្តង (ថ្ងៃទី 16–18)
+
+---
+
+## ពាក្យបញ្ជាសម្រាប់គ្រប់គ្រង ឬកែប្រែកូដថ្ងៃក្រោយ
 
 ```powershell
 cd c:\xampp\htdocs\automation
-git init
-git add .
-git commit -m "Initial commit: Khmer Finance Telegram AI"
-# រួច Push ទៅកាន់ GitHub Private Repository របស់អ្នក
+
+# 1. រត់ Unit Tests ទាំងអស់ (Node + Cloudflare + D1 + Fast XLSX)
+node --test test/app.test.js test/cloudflare.test.js
+
+# 2. Deploy កូដថ្មីឡើង Cloudflare Workers
+npm run cf:deploy
+
+# 3. មើល Live Logs ពេលកំពុងប្រើ Telegram Bot ផ្ទាល់
+npm run cf:tail
 ```
-
----
-
-## ជំហានទី ២ — Deploy លើ Render ($0/ខែ, គ្មាន Credit Card)
-1. ចូលទៅ https://render.com → Sign up ដោយប្រើ **GitHub** (មិនទាមទារ Credit Card ទេ)
-2. ចុច **New + → Web Service** (ឬ **Blueprint** ដើម្បីអានពី `render.yaml` ដោយស្វ័យប្រវត្តិ)
-3. ជ្រើស Repository របស់អ្នក និងកំណត់៖
-   - **Runtime:** `Node`
-   - **Plan:** **`Free`** (`$0/month`)
-   - **Build Command:** `npm install`
-   - **Start Command:** `npm start`
-4. បន្ថែម **Environment Variables** ក្នុង Render Dashboard (យកតម្លៃពី `.env` ក្នុងម៉ាស៊ីនអ្នក)៖
-   - `TIMEZONE` = `Asia/Phnom_Penh`
-   - `TELEGRAM_MODE` = `webhook`
-   - `NGROK_AUTOSTART` = `false`
-   - `TELEGRAM_BOT_TOKEN` = *(Bot Token របស់អ្នក)*
-   - `TELEGRAM_WEBHOOK_SECRET` = `kh_finance_bot_secret_2026`
-   - `TELEGRAM_ALLOWED_CHAT_IDS` = `5947328123` *(Chat ID របស់អ្នក — សំខាន់ណាស់ដើម្បីឱ្យ Bot ស្គាល់អ្នកជានិច្ច)*
-   - `GEMINI_API_KEY` = *(Gemini API Key របស់អ្នក)*
-   - `GEMINI_MODEL` = `gemini-2.5-flash`
-   - `GOOGLE_SHEET_ID` = `1X1bPfJXvijvYggVK3osxfcCXY30HBBrWMtHhWeEjZpA`
-   - `GOOGLE_APPS_SCRIPT_URL` = *(Web App URL របស់អ្នក)*
-   - `GOOGLE_APPS_SCRIPT_SECRET` = `kh_sheet_sync_2026`
-   - `CRON_SECRET` = `kh_finance_bot_secret_2026`
-5. ចុច **Deploy Web Service**។
-   - Render នឹងផ្តល់ URL ជា `https://xxxx.onrender.com` (តាមរយៈ `RENDER_EXTERNAL_URL` ប្រព័ន្ធយើងនឹងប្តូរ Telegram Webhook ទៅ URL នោះដោយស្វ័យប្រវត្តិ!)
-   - ⚠️ **សំខាន់៖** ពេលដំណើរការលើ Cloud រួច សូមបិទ Server លើកុំព្យូទ័រផ្ទាល់ខ្លួនចោល កុំឱ្យ `ngrok` មកដណ្តើម Webhook ពី Cloud!
-
----
-
-## ជំហានទី ៣ — កុំឱ្យ Render Free ដេកលក់ & ផ្ញើ Excel ចុងខែទៀងម៉ោង ($0)
-Render Free នឹង Sleep បើគ្មានចរាចរណ៍ 15 នាទី (750 ម៉ោងហ្វ្រី/ខែ)។ ដើម្បីឱ្យ Bot ឆ្លើយតបភ្លាមៗពេលថ្ងៃ និងផ្ញើ Excel ចុងខែម៉ោង `16:00` ទៀងទាត់៖
-
-1. បង្កើតគណនីហ្វ្រីនៅ https://cron-job.org (គ្មាន Credit Card)
-2. បង្កើត **Cronjob ទី ១ (Keep Awake — កុំឱ្យ Bot យឺតពេលថ្ងៃ)៖**
-   - **URL:** `https://YOUR-APP.onrender.com/api/health`
-   - **Schedule:** រៀងរាល់ **14 នាទីម្តង** (ចន្លោះម៉ោង 06:00 ដល់ 23:00 ដើម្បីសន្សំម៉ោងក្រោម 750h/ខែ)
-3. បង្កើត **Cronjob ទី ២ (ផ្ញើ Excel ប្រចាំខែថ្ងៃទី 27 ម៉ោង 16:00)៖**
-   - **URL:** `https://YOUR-APP.onrender.com/api/cron/monthly-report?secret=kh_finance_bot_secret_2026`
-   - **Schedule:** រៀងរាល់ថ្ងៃ ម៉ោង **16:00** (`Asia/Phnom_Penh`)
-   - *(ប្រព័ន្ធនឹងឆែកដោយស្វ័យប្រវត្តិ៖ ផ្ញើតែនៅថ្ងៃទី 27 (បូកសរុបវដ្តថ្ងៃ 28 ខែមុន → 27 ខែនេះ) និងផ្ញើតែ ១ ដងប៉ុណ្ណោះក្នុង ១ ខែ!)*
-4. បង្កើត **Cronjob ទី ៣ (រំលឹកបង់វិក្កយបត្រទឹក ២ ខែម្តង ថ្ងៃ 16-18)៖**
-   - **URL:** `https://YOUR-APP.onrender.com/api/cron/reminders?secret=kh_finance_bot_secret_2026`
-   - **Schedule:** រៀងរាល់ថ្ងៃ ម៉ោង **09:00** (`Asia/Phnom_Penh`)
-   - *(រំលឹកតែថ្ងៃទី 16-18 រៀងរាល់ 2 ខែម្តង ហើយឈប់រំលឹកភ្លាមពេលអ្នកបានកត់វិក្កយបត្រទឹកចូល Sheet!)*

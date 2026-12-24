@@ -65,6 +65,7 @@ function jsonResponse(payload, status = 200) {
 function getWorkerConfig(env) {
   const allowedRaw = String(env.TELEGRAM_ALLOWED_CHAT_IDS || '');
   return {
+    geminiRelay: env.GEMINI_RELAY || null,
     timezone: String(env.TIMEZONE || 'Asia/Phnom_Penh').trim(),
     botToken: String(env.TELEGRAM_BOT_TOKEN || '').trim(),
     webhookSecret: String(env.TELEGRAM_WEBHOOK_SECRET || '').trim(),
@@ -157,9 +158,55 @@ function pickOptimalPhotoSize(photos = []) {
   return photos[photos.length - 1];
 }
 
-// ============================
-// Telegram API Helpers
-// ============================
+function makeGeminiFetch(cfg, baseFetch = fetch) {
+  if (!cfg?.geminiRelay || baseFetch !== fetch) {
+    return baseFetch;
+  }
+  return async (url, init = {}) => {
+    const id = cfg.geminiRelay.idFromName('gemini-us-west-v1');
+    const stub = cfg.geminiRelay.get(id, { locationHint: 'wnam' });
+    return stub.fetch('https://gemini-relay.internal/generate', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-gemini-target-url': String(url),
+        'x-goog-api-key': init?.headers?.['x-goog-api-key'] || '',
+      },
+      body: init.body,
+    });
+  };
+}
+
+export class GeminiUsRelay {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env;
+  }
+
+  async fetch(request) {
+    const targetUrl = request.headers.get('x-gemini-target-url');
+    const apiKey = request.headers.get('x-goog-api-key');
+    if (!targetUrl || !apiKey) {
+      return new Response(JSON.stringify({ error: 'Missing relay target or key' }), { status: 400 });
+    }
+    const body = await request.text();
+    const upstream = await fetch(targetUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body,
+      signal: AbortSignal.timeout(22000),
+    });
+    return new Response(upstream.body, {
+      status: upstream.status,
+      headers: {
+        'Content-Type': upstream.headers.get('Content-Type') || 'application/json',
+      },
+    });
+  }
+}
 async function tgApi(botToken, method, body = null, fetchImpl = fetch) {
   if (!botToken) throw new Error('TELEGRAM_BOT_TOKEN missing');
   const url = `https://api.telegram.org/bot${botToken}/${method}`;
@@ -819,7 +866,7 @@ export async function processTelegramUpdate(
       mediaBase64,
       mimeType,
       defaultLocation,
-      fetchImpl,
+      fetchImpl: makeGeminiFetch(cfg, fetchImpl),
     });
 
     if (!parsed.isTransaction || !parsed.transactions.length) {
@@ -1072,6 +1119,7 @@ export default {
       results.gemini = await testGeminiRestConnection({
         apiKey: cfg.geminiApiKey,
         preferredModel: cfg.geminiModel,
+        fetchImpl: makeGeminiFetch(cfg),
       });
       try {
         const me = await tgApi(cfg.botToken, 'getMe');
@@ -1140,6 +1188,7 @@ export default {
             preferredModel: cfg.geminiModel,
             timezone: cfg.timezone,
             text: String(body.text),
+            fetchImpl: makeGeminiFetch(cfg),
           });
           if (!parsed.isTransaction) {
             return jsonResponse(

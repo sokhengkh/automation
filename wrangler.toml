@@ -14,6 +14,15 @@ binding = "DB"
 database_name = "khmer-finance-db"
 database_id = "7137ab7b-ad72-45db-9dc0-d49914257aa5"
 
+[durable_objects]
+bindings = [
+  { name = "GEMINI_RELAY", class_name = "GeminiUsRelay" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["GeminiUsRelay"]
+
 [triggers]
 crons = [
   "*/2 * * * *",
