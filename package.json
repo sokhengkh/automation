@@ -11,7 +11,9 @@
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
     "test": "node --test test/*.test.js",
-    "verify": "node scripts/verify-apis.js"
+    "verify": "node scripts/verify-apis.js",
+    "cf:deploy": "wrangler deploy",
+    "cf:tail": "wrangler tail"
   },
   "dependencies": {
     "@google/genai": "^1.0.0",
@@ -20,5 +22,8 @@
     "express": "^4.21.2",
     "googleapis": "^144.0.0",
     "node-cron": "^3.0.3"
+  },
+  "devDependencies": {
+    "wrangler": "^4.177.0"
   }
 }

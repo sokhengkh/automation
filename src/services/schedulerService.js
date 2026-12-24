@@ -133,6 +133,9 @@ export class SchedulerService {
 
   async runMonthlyCheck({ force = false, monthKey = null, now = new Date() } = {}) {
     return this._enqueueMonthly(async () => {
+      if (!force && (this.telegram?.mode === 'standby_cloudflare' || config.telegram.mode === 'disabled')) {
+        return { skipped: true, reason: 'Primary bot active on Cloudflare Workers' };
+      }
       const targetMonth =
         monthKey || getCurrentPayCycleKey(now, this.timezone, this.scheduleConfig.cycleStartDay);
 
@@ -216,6 +219,9 @@ export class SchedulerService {
 
   async runWaterBillCheck({ force = false, now = new Date() } = {}) {
     return this._enqueueWater(async () => {
+      if (!force && (this.telegram?.mode === 'standby_cloudflare' || config.telegram.mode === 'disabled')) {
+        return { skipped: true, reason: 'Primary bot active on Cloudflare Workers' };
+      }
       const wbCfg = this.remindersConfig.waterBill;
       if (!force && !wbCfg.enabled) {
         return { skipped: true, reason: 'Water bill reminder disabled' };
@@ -349,7 +355,8 @@ export class SchedulerService {
     );
 
     const keepAliveUrl = this.getKeepAliveTargetUrl();
-    const keepAliveEnabled = this.keepAliveConfig?.enabled !== false && Boolean(keepAliveUrl);
+    const isStandby = this.telegram?.mode === 'standby_cloudflare' || config.telegram.mode === 'disabled';
+    const keepAliveEnabled = !isStandby && this.keepAliveConfig?.enabled !== false && Boolean(keepAliveUrl);
     const intervalMs = Math.max(60000, Number(this.keepAliveConfig?.intervalMs || 8 * 60 * 1000));
     this.keepAliveStats.enabled = keepAliveEnabled;
     this.keepAliveStats.targetUrl = keepAliveUrl || null;

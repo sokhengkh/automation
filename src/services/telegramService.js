@@ -888,6 +888,18 @@ export class TelegramService {
 
     const info = await this.apiCall('getWebhookInfo');
     this.lastWebhookCheckAt = new Date().toISOString();
+    if (
+      webhookUrl.includes('.onrender.com') &&
+      String(info?.url || '').includes('.workers.dev/webhook/telegram')
+    ) {
+      console.log(
+        `[Telegram] Cloudflare Worker webhook detected (${info.url}); stopping Render webhook watchdog.`
+      );
+      this.mode = 'standby_cloudflare';
+      this.webhookUrl = info.url;
+      this._clearWatchdogTimer();
+      return { ok: true, recovered: 0, reason: 'cloudflare_primary_active' };
+    }
     const pending = Number(info?.pending_update_count || 0);
     const urlMismatch = info?.url !== webhookUrl;
     const hasWebhookError = Boolean(info?.last_error_date || info?.last_error_message);
@@ -988,6 +1000,28 @@ export class TelegramService {
     }
     this.botInfo = await this.apiCall('getMe');
     console.log(`[Telegram] Connected bot @${this.botInfo.username}`);
+
+    if (config.telegram.mode === 'disabled' || config.telegram.mode === 'off') {
+      console.log('[Telegram] TELEGRAM_MODE=disabled; skipping Telegram bot startup on this host.');
+      return;
+    }
+
+    // If running on Render backup host while primary webhook is already live on Cloudflare Workers, do not hijack it
+    if (publicHttpsUrl && publicHttpsUrl.includes('.onrender.com')) {
+      try {
+        const currentInfo = await this.apiCall('getWebhookInfo');
+        if (String(currentInfo?.url || '').includes('.workers.dev/webhook/telegram')) {
+          console.log(
+            `[Telegram] Primary Cloudflare Worker webhook is active (${currentInfo.url}); Render instance standing down.`
+          );
+          this.mode = 'standby_cloudflare';
+          this.webhookUrl = currentInfo.url;
+          return;
+        }
+      } catch (err) {
+        console.warn('[Telegram] Pre-check of existing webhook failed:', err.message);
+      }
+    }
 
     if (config.telegram.mode === 'polling') {
       await this.startPolling();

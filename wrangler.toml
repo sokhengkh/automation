@@ -1,0 +1,39 @@
+name = "khmer-finance-telegram-bot"
+main = "cloudflare/worker.js"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/api/*", "/webhook/*"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "khmer-finance-db"
+database_id = "7137ab7b-ad72-45db-9dc0-d49914257aa5"
+
+[triggers]
+crons = [
+  "*/2 * * * *",
+  "0 9 * * *",
+  "0 2 * * *"
+]
+
+[vars]
+TIMEZONE = "Asia/Phnom_Penh"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+GOOGLE_SHEET_ID = "1X1bPfJXvijvYggVK3osxfcCXY30HBBrWMtHhWeEjZpA"
+GOOGLE_SHEET_TAB = "Transactions"
+TELEGRAM_ALLOWED_CHAT_IDS = "5947328123,1860509276"
+MONTHLY_REPORT_DAY = "27"
+MONTHLY_REPORT_CYCLE_START_DAY = "28"
+MONTHLY_REPORT_HOUR = "16"
+MONTHLY_REPORT_MINUTE = "0"
+WATER_BILL_ENABLED = "true"
+WATER_BILL_ANCHOR_MONTH = "2027-01"
+WATER_BILL_START_DAY = "16"
+WATER_BILL_END_DAY = "18"
+WATER_BILL_REMINDER_HOUR = "9"
+WATER_BILL_REMINDER_MINUTE = "0"

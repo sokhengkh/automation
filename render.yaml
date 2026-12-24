@@ -10,11 +10,11 @@ services:
       - key: TIMEZONE
         value: Asia/Phnom_Penh
       - key: TELEGRAM_MODE
-        value: webhook
+        value: disabled
       - key: NGROK_AUTOSTART
         value: "false"
       - key: KEEP_ALIVE_ENABLED
-        value: "true"
+        value: "false"
       - key: GEMINI_MODEL
         value: gemini-3.5-flash-lite
       - key: MONTHLY_REPORT_DAY

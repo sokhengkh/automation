@@ -51,7 +51,9 @@ async function fetchStatus() {
       : 'Not Configured';
   el('stTelegramSub').textContent =
     data.telegram.mode === 'webhook'
-      ? 'Webhook Active (ngrok)'
+      ? data.runtime && String(data.runtime).includes('cloudflare')
+        ? 'Webhook Active (Cloudflare Edge 24/7)'
+        : 'Webhook Active'
       : data.telegram.mode === 'polling'
         ? 'Polling Mode'
         : 'Idle';
