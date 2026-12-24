@@ -1,0 +1,30 @@
+name: Keep Render Bot Awake
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: keep-render-bot-awake
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      RENDER_HEALTH_URL: ${{ vars.RENDER_HEALTH_URL || 'https://khmer-finance-telegram-bot.onrender.com/api/health' }}
+    steps:
+      - name: Ping Render health endpoint (holds connection through cold start if sleeping)
+        run: |
+          curl -fsSL \
+            --max-time 90 \
+            --connect-timeout 20 \
+            --retry 3 \
+            --retry-delay 5 \
+            --retry-all-errors \
+            -H "Cache-Control: no-cache, no-store" \
+            -H "User-Agent: KhmerFinanceBot-GitHubKeepAwake/1.0" \
+            "${RENDER_HEALTH_URL}?source=github-actions&ts=$(date +%s)"
+          echo ""

@@ -18,6 +18,9 @@ export class SchedulerService {
     sheets = sheetsService,
     scheduleConfig = config.schedule,
     remindersConfig = config.reminders,
+    keepAliveConfig = config.keepAlive,
+    publicUrl = null,
+    fetchImpl = globalThis.fetch,
     timezone = config.timezone,
   } = {}) {
     this.storage = storage;
@@ -25,11 +28,95 @@ export class SchedulerService {
     this.sheets = sheets;
     this.scheduleConfig = scheduleConfig;
     this.remindersConfig = remindersConfig;
+    this.keepAliveConfig = keepAliveConfig;
+    this._explicitPublicUrl = publicUrl;
+    this.fetchImpl = fetchImpl;
     this.timezone = timezone;
     this.task = null;
     this.waterTask = null;
+    this.keepAliveTimer = null;
+    this.keepAliveStats = {
+      enabled: false,
+      targetUrl: null,
+      intervalMs: Number(keepAliveConfig?.intervalMs || 8 * 60 * 1000),
+      pingCount: 0,
+      lastPingAt: null,
+      lastPingOk: null,
+      lastError: null,
+    };
     this._monthlyLock = Promise.resolve();
     this._waterLock = Promise.resolve();
+  }
+
+  getKeepAliveTargetUrl() {
+    const rawBase = String(
+      this._explicitPublicUrl !== null && this._explicitPublicUrl !== undefined
+        ? this._explicitPublicUrl
+        : config.publicUrl || ''
+    )
+      .trim()
+      .replace(/\/+$/, '');
+    if (!rawBase || !/^https?:\/\//i.test(rawBase)) return '';
+    if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(rawBase)) return '';
+    return `${rawBase}/api/health`;
+  }
+
+  getKeepAliveStatus() {
+    return { ...this.keepAliveStats };
+  }
+
+  async runKeepAlivePing() {
+    const targetUrl = this.getKeepAliveTargetUrl();
+    if (!targetUrl) {
+      return { skipped: true, reason: 'No public cloud URL configured' };
+    }
+
+    let pingOk = false;
+    let pingErr = null;
+    try {
+      const res = await this.fetchImpl(`${targetUrl}?source=self-keepalive&ts=${Date.now()}`, {
+        method: 'GET',
+        headers: {
+          'Cache-Control': 'no-cache, no-store',
+          'User-Agent': 'KhmerFinanceBot-SelfKeepAlive/1.0',
+        },
+        signal: AbortSignal.timeout(20000),
+      });
+      pingOk = res.ok;
+      if (!res.ok) {
+        pingErr = `HTTP ${res.status}`;
+      }
+    } catch (err) {
+      pingErr = err.message;
+    }
+
+    this.keepAliveStats.pingCount += 1;
+    this.keepAliveStats.lastPingAt = new Date().toISOString();
+    this.keepAliveStats.lastPingOk = pingOk;
+    this.keepAliveStats.lastError = pingErr;
+
+    // Opportunistically flush any unsynced local transactions before Render container rotation
+    try {
+      if (this.storage && this.sheets && typeof this.storage.getAllTransactions === 'function') {
+        const all = await this.storage.getAllTransactions();
+        if (Array.isArray(all) && all.some((tx) => !tx.syncedToSheet)) {
+          await this.sheets.syncPending();
+        }
+      }
+    } catch (err) {
+      console.warn('[KeepAlive] Pending sheet sync retry failed:', err.message);
+    }
+
+    // Opportunistically verify Telegram webhook queue is healthy and not stuck in backoff
+    try {
+      if (this.telegram && typeof this.telegram.checkWebhookHealth === 'function') {
+        await this.telegram.checkWebhookHealth();
+      }
+    } catch (err) {
+      console.warn('[KeepAlive] Webhook health check warning:', err.message);
+    }
+
+    return { skipped: false, ok: pingOk, targetUrl, ...(pingErr ? { error: pingErr } : {}) };
   }
 
   _enqueueMonthly(fn) {
@@ -260,6 +347,30 @@ export class SchedulerService {
     console.log(
       `[Scheduler] Monthly payday-cycle report check armed: day ${this.scheduleConfig.day} at ${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')} (${this.timezone}, cycle ${this.scheduleConfig.cycleStartDay}->${this.scheduleConfig.day})`
     );
+
+    const keepAliveUrl = this.getKeepAliveTargetUrl();
+    const keepAliveEnabled = this.keepAliveConfig?.enabled !== false && Boolean(keepAliveUrl);
+    const intervalMs = Math.max(60000, Number(this.keepAliveConfig?.intervalMs || 8 * 60 * 1000));
+    this.keepAliveStats.enabled = keepAliveEnabled;
+    this.keepAliveStats.targetUrl = keepAliveUrl || null;
+    this.keepAliveStats.intervalMs = intervalMs;
+
+    if (this.keepAliveTimer) {
+      clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = null;
+    }
+
+    if (keepAliveEnabled) {
+      this.keepAliveTimer = setInterval(() => {
+        void this.runKeepAlivePing();
+      }, intervalMs);
+      if (typeof this.keepAliveTimer.unref === 'function') {
+        this.keepAliveTimer.unref();
+      }
+      console.log(
+        `[Scheduler] Cloud keep-alive armed: ${keepAliveUrl} every ${Math.round(intervalMs / 60000)} min`
+      );
+    }
   }
 
   stop() {
@@ -270,6 +381,10 @@ export class SchedulerService {
     if (this.waterTask) {
       this.waterTask.stop();
       this.waterTask = null;
+    }
+    if (this.keepAliveTimer) {
+      clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = null;
     }
   }
 }

@@ -55,11 +55,17 @@ export function normalizeCurrency(rawCurrency) {
   return '$';
 }
 
+const KHMER_DIGITS = '០១២៣៤៥៦៧៨៩';
+
+export function replaceKhmerDigits(input) {
+  return String(input ?? '').replace(/[០-៩]/g, (ch) => String(KHMER_DIGITS.indexOf(ch)));
+}
+
 export function normalizeAmount(rawAmount) {
   if (typeof rawAmount === 'number') {
     return Number.isFinite(rawAmount) ? Math.abs(rawAmount) : 0;
   }
-  const cleaned = String(rawAmount || '')
+  const cleaned = replaceKhmerDigits(rawAmount)
     .replace(/[,$\s៛]/g, '')
     .replace(/[^\d.-]/g, '');
   const parsed = Number.parseFloat(cleaned);
@@ -79,7 +85,7 @@ export function formatMoney(amount, currency) {
 
 export function normalizeTransactionRecord(raw, { defaultDate, defaultLocation = '' } = {}) {
   const fallbackDate = defaultDate || getNowDateTimeString();
-  let date = String(raw.date || raw.Date || '').trim();
+  let date = replaceKhmerDigits(raw.date || raw.Date || '').trim();
   if (!/^\d{4}-\d{2}-\d{2}/.test(date)) {
     date = fallbackDate;
   } else if (date.length === 10) {

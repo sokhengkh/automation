@@ -4,9 +4,32 @@ import { extractMonthKey, isDateInRange } from '../utils/dateUtils.js';
 import { fromSheetRow, SHEET_HEADERS, toSheetRow } from '../utils/financeUtils.js';
 import { storageService } from './storageService.js';
 
+function isRetryableSheetsError(err, status = 0) {
+  if (status === 429 || status >= 500) return true;
+  const msg = String(err?.message || err || '').toLowerCase();
+  return (
+    err?.name === 'AbortError' ||
+    err?.name === 'TimeoutError' ||
+    msg.includes('fetch failed') ||
+    msg.includes('network') ||
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('aborted') ||
+    msg.includes('econnreset') ||
+    msg.includes('etimedout') ||
+    msg.includes('socket') ||
+    msg.includes('non-json response (5') ||
+    msg.includes('non-json response (429') ||
+    msg.includes('service invoked too many times') ||
+    msg.includes('lock') ||
+    msg.includes('internal error')
+  );
+}
+
 export class SheetsService {
   constructor() {
     this._sheetsClient = null;
+    this._flushingPending = false;
   }
 
   async _hasServiceAccountFile() {
@@ -68,37 +91,76 @@ export class SheetsService {
 
   async _callAppsScript(payload) {
     const url = config.googleSheet.appsScriptUrl;
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        secret: config.googleSheet.appsScriptSecret,
-        ...payload,
-      }),
-      redirect: 'follow',
-    });
+    const maxAttempts = 3;
+    let lastErr;
 
-    const text = await res.text();
-    let parsed;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      let status = 0;
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            secret: config.googleSheet.appsScriptSecret,
+            ...payload,
+          }),
+          redirect: 'follow',
+          signal: AbortSignal.timeout(25000),
+        });
+        status = res.status;
+
+        const text = await res.text();
+        let parsed;
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          throw new Error(`Apps Script returned non-JSON response (${res.status}): ${text.slice(0, 200)}`);
+        }
+        if (!parsed.ok) {
+          throw new Error(parsed.error || 'Apps Script error');
+        }
+        return parsed;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < maxAttempts && isRetryableSheetsError(err, status)) {
+          await new Promise((r) => setTimeout(r, 600 * attempt));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
+  }
+
+  async _flushOlderUnsynced(excludeIds = []) {
+    if (this._flushingPending) return;
+    this._flushingPending = true;
     try {
-      parsed = JSON.parse(text);
-    } catch {
-      throw new Error(`Apps Script returned non-JSON response (${res.status}): ${text.slice(0, 200)}`);
+      const skip = new Set(excludeIds);
+      const all = await storageService.getAllTransactions();
+      const olderPending = all.filter((tx) => !tx.syncedToSheet && !skip.has(tx.id));
+      if (olderPending.length > 0) {
+        await this.appendTransactions(olderPending);
+      }
+    } catch (err) {
+      console.warn('[SheetsService] Background flush of older unsynced rows deferred:', err.message);
+    } finally {
+      this._flushingPending = false;
     }
-    if (!parsed.ok) {
-      throw new Error(parsed.error || 'Apps Script error');
-    }
-    return parsed;
   }
 
   async appendTransactions(transactions) {
     if (!transactions.length) return { synced: false, mode: await this.getMode() };
     const mode = await this.getMode();
     const rows = transactions.map(toSheetRow);
+    const ids = transactions.map((t) => t.id).filter(Boolean);
 
     if (mode === 'apps_script') {
       await this._callAppsScript({ action: 'append', rows });
-      await storageService.markSynced(transactions.map((t) => t.id));
+      await storageService.markSynced(ids);
+      if (!this._flushingPending) {
+        void this._flushOlderUnsynced(ids);
+      }
       return { synced: true, mode };
     }
 
@@ -111,7 +173,10 @@ export class SheetsService {
         valueInputOption: 'USER_ENTERED',
         requestBody: { values: rows },
       });
-      await storageService.markSynced(transactions.map((t) => t.id));
+      await storageService.markSynced(ids);
+      if (!this._flushingPending) {
+        void this._flushOlderUnsynced(ids);
+      }
       return { synced: true, mode };
     }
 

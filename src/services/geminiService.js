@@ -97,9 +97,17 @@ Rules:
 
 const STATIC_FALLBACK_MODELS = [
   'gemini-3.5-flash-lite',
+  'gemini-3.5-flash',
+  'gemini-2.5-flash',
+  'gemini-flash-latest',
   'gemini-flash-lite-latest',
   'gemini-3-flash-preview',
+];
+
+const UPGRADE_MULTIMODAL_MODELS = [
+  'gemini-3.5-flash',
   'gemini-2.5-flash',
+  'gemini-flash-latest',
 ];
 
 const EXCLUDED_MODEL_TOKENS = [
@@ -163,12 +171,16 @@ function parseGeminiJson(rawText) {
 }
 
 function isRetryableGeminiError(err) {
+  if (err instanceof SyntaxError) return true;
   const msg = String(err?.message || err);
   return (
+    msg.includes('500') ||
+    msg.includes('502') ||
     msg.includes('503') ||
     msg.includes('504') ||
     msg.includes('429') ||
     msg.includes('404') ||
+    msg.includes('INTERNAL') ||
     msg.includes('UNAVAILABLE') ||
     msg.includes('DEADLINE_EXCEEDED') ||
     msg.includes('NOT_FOUND') ||
@@ -177,7 +189,11 @@ function isRetryableGeminiError(err) {
     msg.includes('fetch failed') ||
     msg.includes('timeout') ||
     msg.includes('aborted') ||
-    msg.includes('empty JSON response')
+    msg.includes('ECONNRESET') ||
+    msg.includes('empty JSON response') ||
+    msg.includes('Unexpected token') ||
+    msg.includes('Unexpected end') ||
+    msg.includes('JSON')
   );
 }
 
@@ -221,30 +237,61 @@ export class GeminiService {
       ? `User input / caption: ${text}`
       : mimeType.startsWith('audio/')
         ? 'Transcribe this Khmer/English voice message and extract all income/expense transactions.'
-        : 'Read this receipt/image carefully and extract the income/expense transaction details.';
+        : 'Read this receipt/document/image carefully and extract the income/expense transaction details.';
 
     parts.push({ text: promptText });
 
-    const response = await this._generateWithFallback(parts, {
+    const genConfig = {
       systemInstruction: buildSystemInstruction(this.timezone),
       responseMimeType: 'application/json',
       responseJsonSchema: RESPONSE_SCHEMA,
       temperature: 0.1,
+    };
+
+    const { parsedJson: parsed, modelUsed } = await this._generateWithFallback(parts, genConfig, {
+      expectJson: true,
     });
 
-    const rawText = response.text || '';
-    const parsed = parseGeminiJson(rawText);
     const defaultDate = getNowDateTimeString(this.timezone);
+    const extractValidTransactions = (payload) =>
+      Array.isArray(payload?.transactions)
+        ? payload.transactions
+            .map((tx) => normalizeTransactionRecord(tx, { defaultDate, defaultLocation }))
+            .filter((tx) => tx.amount > 0)
+        : [];
 
-    const transactions = Array.isArray(parsed.transactions)
-      ? parsed.transactions
-          .map((tx) => normalizeTransactionRecord(tx, { defaultDate, defaultLocation }))
-          .filter((tx) => tx.amount > 0)
-      : [];
+    let transactions = extractValidTransactions(parsed);
+    let finalParsed = parsed;
+
+    // If a Lite model could not extract an amount from a receipt photo, PDF, or voice note, verify once with a full Flash model
+    if (
+      transactions.length === 0 &&
+      Boolean(mediaBuffer && mimeType) &&
+      String(modelUsed || '').includes('lite')
+    ) {
+      try {
+        const upgraded = await this._generateWithFallback(parts, genConfig, {
+          expectJson: true,
+          candidateModels: UPGRADE_MULTIMODAL_MODELS,
+          updateActiveModel: false,
+          discoverOnFail: false,
+        });
+        const upgradedTxs = extractValidTransactions(upgraded.parsedJson);
+        if (upgradedTxs.length > 0) {
+          console.log(
+            `[Gemini] Rescued multimodal extraction via ${upgraded.modelUsed} (${upgradedTxs.length} tx)`
+          );
+          transactions = upgradedTxs;
+          finalParsed = upgraded.parsedJson;
+        }
+      } catch (err) {
+        console.warn('[Gemini] Secondary multimodal verification skipped:', err.message);
+      }
+    }
 
     return {
-      isTransaction: Boolean(parsed.isTransaction) && transactions.length > 0,
-      replyText: String(parsed.replyText || '').trim(),
+      isTransaction: Boolean(finalParsed?.isTransaction) && transactions.length > 0,
+      replyText: String(finalParsed?.replyText || '').trim(),
       transactions,
     };
   }
@@ -288,10 +335,21 @@ export class GeminiService {
     });
   }
 
-  async _generateWithFallback(contents, genConfig) {
-    const initialModels = [
-      ...new Set([this.activeModel, this.model, ...STATIC_FALLBACK_MODELS]),
-    ].filter((m) => m && !this.retiredModels.has(m));
+  async _generateWithFallback(
+    contents,
+    genConfig,
+    {
+      expectJson = false,
+      candidateModels = null,
+      updateActiveModel = true,
+      discoverOnFail = true,
+    } = {}
+  ) {
+    const initialModels = (
+      Array.isArray(candidateModels) && candidateModels.length > 0
+        ? [...new Set(candidateModels)]
+        : [...new Set([this.activeModel, this.model, ...STATIC_FALLBACK_MODELS])]
+    ).filter((m) => m && !this.retiredModels.has(m));
 
     const tried = new Set();
     let lastError;
@@ -304,11 +362,15 @@ export class GeminiService {
 
         try {
           const res = await this._tryGenerate(modelName, contents, genConfig);
-          if (modelName !== this.activeModel) {
+          let parsedJson = null;
+          if (expectJson) {
+            parsedJson = parseGeminiJson(res?.text || '');
+          }
+          if (updateActiveModel && modelName !== this.activeModel) {
             console.log(`[Gemini] Auto-healed active model -> ${modelName}`);
             this.activeModel = modelName;
           }
-          return res;
+          return expectJson ? { response: res, parsedJson, modelUsed: modelName } : res;
         } catch (err) {
           lastError = err;
           if (isModelNotFoundError(err)) {
@@ -326,15 +388,17 @@ export class GeminiService {
     const primaryRes = await tryList(initialModels);
     if (primaryRes) return primaryRes;
 
-    // Self-heal by querying live models from Google API when configured/static models fail
-    const discovered = await this._discoverLiveModels();
-    const extraCandidates = discovered
-      .filter((m) => !tried.has(m) && !this.retiredModels.has(m))
-      .slice(0, 4);
+    if (discoverOnFail) {
+      // Self-heal by querying live models from Google API when configured/static models fail
+      const discovered = await this._discoverLiveModels();
+      const extraCandidates = discovered
+        .filter((m) => !tried.has(m) && !this.retiredModels.has(m))
+        .slice(0, 4);
 
-    if (extraCandidates.length > 0) {
-      const healedRes = await tryList(extraCandidates);
-      if (healedRes) return healedRes;
+      if (extraCandidates.length > 0) {
+        const healedRes = await tryList(extraCandidates);
+        if (healedRes) return healedRes;
+      }
     }
 
     throw lastError || new Error('No available Gemini Flash models succeeded.');

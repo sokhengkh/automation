@@ -71,6 +71,11 @@ export const config = {
     },
   },
 
+  keepAlive: {
+    enabled: String(process.env.KEEP_ALIVE_ENABLED || 'true').toLowerCase() === 'true',
+    intervalMs: Number(process.env.KEEP_ALIVE_INTERVAL_MS || 8 * 60 * 1000),
+  },
+
   paths: {
     dataDir: path.join(ROOT_DIR, 'data'),
     reportsDir: path.join(ROOT_DIR, 'reports'),

@@ -48,6 +48,7 @@ export function createApp() {
 
       res.json({
         ok: true,
+        uptimeSeconds: Math.floor(process.uptime()),
         timezone: config.timezone,
         currentMonth: getCurrentMonthKey(config.timezone),
         currentCycle,
@@ -59,7 +60,11 @@ export function createApp() {
           username: telegramService.botInfo?.username || null,
           webhookUrl: telegramService.webhookUrl || null,
           ownerChatIds: state.ownerChatIds,
+          watchdogActive: Boolean(telegramService._watchdogTimer),
+          lastWebhookCheckAt: telegramService.lastWebhookCheckAt,
+          recoveredUpdatesCount: telegramService.recoveredUpdatesCount,
         },
+        keepAlive: schedulerService.getKeepAliveStatus(),
         ngrok: {
           publicUrl: ngrokService.publicUrl || (await ngrokService.getExistingTunnelUrl()) || null,
         },

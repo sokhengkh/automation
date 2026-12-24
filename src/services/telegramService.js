@@ -33,9 +33,28 @@ const IMAGE_EXT_TO_MIME = {
   '.heif': 'image/heif',
 };
 
+const AUDIO_EXT_TO_MIME = {
+  '.ogg': 'audio/ogg',
+  '.oga': 'audio/ogg',
+  '.opus': 'audio/ogg',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.wav': 'audio/wav',
+  '.aac': 'audio/aac',
+  '.flac': 'audio/flac',
+};
+
 function inferImageMimeFromPath(fileNameOrPath = '', fallback = '') {
   const lower = String(fileNameOrPath || '').trim().toLowerCase();
   for (const [ext, mime] of Object.entries(IMAGE_EXT_TO_MIME)) {
+    if (lower.endsWith(ext)) return mime;
+  }
+  return fallback;
+}
+
+function inferAudioMimeFromPath(fileNameOrPath = '', fallback = '') {
+  const lower = String(fileNameOrPath || '').trim().toLowerCase();
+  for (const [ext, mime] of Object.entries(AUDIO_EXT_TO_MIME)) {
     if (lower.endsWith(ext)) return mime;
   }
   return fallback;
@@ -46,6 +65,43 @@ export function detectDocumentImageMime(doc) {
   const rawMime = String(doc.mime_type || '').trim().toLowerCase();
   if (rawMime.startsWith('image/')) return rawMime;
   return inferImageMimeFromPath(doc.file_name, '');
+}
+
+export function detectSupportedDocumentMedia(doc) {
+  if (!doc) return null;
+  const imgMime = detectDocumentImageMime(doc);
+  if (imgMime) {
+    return { mimeType: imgMime, messageType: 'photo_document' };
+  }
+  const rawMime = String(doc.mime_type || '').trim().toLowerCase();
+  const lowerName = String(doc.file_name || '').trim().toLowerCase();
+  if (rawMime === 'application/pdf' || lowerName.endsWith('.pdf')) {
+    return { mimeType: 'application/pdf', messageType: 'pdf_document' };
+  }
+  if (rawMime.startsWith('audio/')) {
+    return { mimeType: rawMime, messageType: 'voice_document' };
+  }
+  const audioMime = inferAudioMimeFromPath(lowerName, '');
+  if (audioMime) {
+    return { mimeType: audioMime, messageType: 'voice_document' };
+  }
+  return null;
+}
+
+function isTransientNetworkError(err) {
+  const msg = String(err?.message || err || '').toLowerCase();
+  return (
+    err?.name === 'AbortError' ||
+    err?.name === 'TimeoutError' ||
+    msg.includes('fetch failed') ||
+    msg.includes('network') ||
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('aborted') ||
+    msg.includes('econnreset') ||
+    msg.includes('etimedout') ||
+    msg.includes('socket')
+  );
 }
 
 export class TelegramService {
@@ -61,12 +117,24 @@ export class TelegramService {
     this._inFlightManualReports = new Set();
     this._recentManualReports = new Map();
     this._postBootTimer = null;
+    this._watchdogTimer = null;
+    this._recoveryPromise = null;
+    this._lastObservedPendingCount = 0;
+    this.lastWebhookCheckAt = null;
+    this.recoveredUpdatesCount = 0;
   }
 
   _clearPostBootTimer() {
     if (this._postBootTimer) {
       clearTimeout(this._postBootTimer);
       this._postBootTimer = null;
+    }
+  }
+
+  _clearWatchdogTimer() {
+    if (this._watchdogTimer) {
+      clearInterval(this._watchdogTimer);
+      this._watchdogTimer = null;
     }
   }
 
@@ -107,20 +175,62 @@ export class TelegramService {
   async apiCall(method, body = null) {
     if (!this.token) throw new Error('TELEGRAM_BOT_TOKEN missing');
     const url = `https://api.telegram.org/bot${this.token}/${method}`;
-    const options = body
-      ? {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        }
-      : { method: 'GET' };
+    const longPollSec = method === 'getUpdates' ? Number(body?.timeout || 0) : 0;
+    const timeoutMs = Math.max(25000, (longPollSec + 20) * 1000);
+    const maxAttempts = 3;
+    let lastErr;
 
-    const res = await fetch(url, options);
-    const data = await res.json();
-    if (!data.ok) {
-      throw new Error(`Telegram API ${method} failed: ${data.description || res.status}`);
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        const options = body
+          ? {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(body),
+              signal: AbortSignal.timeout(timeoutMs),
+            }
+          : {
+              method: 'GET',
+              signal: AbortSignal.timeout(timeoutMs),
+            };
+
+        const res = await fetch(url, options);
+        const rawText = await res.text();
+        let data = null;
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          if (res.status >= 500 && attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 400 * attempt));
+            continue;
+          }
+          throw new Error(`Telegram API ${method} returned non-JSON (${res.status})`);
+        }
+
+        if (!data.ok) {
+          const code = Number(data.error_code || res.status || 0);
+          if (code === 429 && attempt < maxAttempts) {
+            const retryAfterMs = Math.min(5000, (Number(data?.parameters?.retry_after) || 1) * 1000);
+            await new Promise((r) => setTimeout(r, retryAfterMs));
+            continue;
+          }
+          if (code >= 500 && attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 400 * attempt));
+            continue;
+          }
+          throw new Error(`Telegram API ${method} failed: ${data.description || res.status}`);
+        }
+        return data.result;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < maxAttempts && isTransientNetworkError(err)) {
+          await new Promise((r) => setTimeout(r, 400 * attempt));
+          continue;
+        }
+        throw err;
+      }
     }
-    return data.result;
+    throw lastErr;
   }
 
   async sendMessage(chatId, htmlText, extra = {}) {
@@ -165,40 +275,82 @@ export class TelegramService {
 
   async sendDocument(chatId, buffer, filename, caption = '') {
     if (!this.token) throw new Error('TELEGRAM_BOT_TOKEN missing');
-    const form = new FormData();
-    form.append('chat_id', String(chatId));
-    if (caption) {
-      form.append('caption', caption);
-      form.append('parse_mode', 'HTML');
-    }
-    const blob = new Blob([buffer], {
-      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    });
-    form.append('document', blob, filename);
+    const maxAttempts = 2;
+    let lastErr;
 
-    const res = await fetch(`https://api.telegram.org/bot${this.token}/sendDocument`, {
-      method: 'POST',
-      body: form,
-    });
-    const data = await res.json();
-    if (!data.ok) {
-      throw new Error(`Telegram sendDocument failed: ${data.description || res.status}`);
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        const form = new FormData();
+        form.append('chat_id', String(chatId));
+        if (caption) {
+          form.append('caption', caption);
+          form.append('parse_mode', 'HTML');
+        }
+        const blob = new Blob([buffer], {
+          type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        });
+        form.append('document', blob, filename);
+
+        const res = await fetch(`https://api.telegram.org/bot${this.token}/sendDocument`, {
+          method: 'POST',
+          body: form,
+          signal: AbortSignal.timeout(45000),
+        });
+        const data = await res.json();
+        if (!data.ok) {
+          const code = Number(data.error_code || res.status || 0);
+          if ((code === 429 || code >= 500) && attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 1000 * attempt));
+            continue;
+          }
+          throw new Error(`Telegram sendDocument failed: ${data.description || res.status}`);
+        }
+        return data.result;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < maxAttempts && isTransientNetworkError(err)) {
+          await new Promise((r) => setTimeout(r, 800 * attempt));
+          continue;
+        }
+        throw err;
+      }
     }
-    return data.result;
+    throw lastErr;
   }
 
   async downloadFile(fileId) {
     const fileInfo = await this.apiCall('getFile', { file_id: fileId });
     const filePath = fileInfo.file_path;
-    const res = await fetch(`https://api.telegram.org/file/bot${this.token}/${filePath}`);
-    if (!res.ok) {
-      throw new Error(`Failed to download Telegram file (${res.status})`);
+    const maxAttempts = 3;
+    let lastErr;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        const res = await fetch(`https://api.telegram.org/file/bot${this.token}/${filePath}`, {
+          signal: AbortSignal.timeout(30000),
+        });
+        if (!res.ok) {
+          if (res.status >= 500 && attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 400 * attempt));
+            continue;
+          }
+          throw new Error(`Failed to download Telegram file (${res.status})`);
+        }
+        const arrayBuffer = await res.arrayBuffer();
+        return {
+          buffer: Buffer.from(arrayBuffer),
+          filePath,
+        };
+      } catch (err) {
+        lastErr = err;
+        if (attempt < maxAttempts && isTransientNetworkError(err)) {
+          await new Promise((r) => setTimeout(r, 400 * attempt));
+          continue;
+        }
+        throw err;
+      }
     }
-    const arrayBuffer = await res.arrayBuffer();
-    return {
-      buffer: Buffer.from(arrayBuffer),
-      filePath,
-    };
+    throw lastErr;
   }
 
   async isChatAllowed(chatId) {
@@ -549,9 +701,10 @@ export class TelegramService {
     }
 
     try {
-      const text = (message.text || '').trim();
-      if (text.startsWith('/')) {
-        await this.handleCommand(chatId, text);
+      const rawText = (message.text || '').trim();
+      const captionText = (message.caption || '').trim();
+      if (rawText.startsWith('/')) {
+        await this.handleCommand(chatId, rawText);
         return;
       }
 
@@ -568,7 +721,7 @@ export class TelegramService {
         const { buffer } = await this.downloadFile(mediaObj.file_id);
         const mimeType = mediaObj.mime_type || 'audio/ogg';
         const parsed = await geminiService.parseInput({
-          text: message.caption || '',
+          text: captionText,
           mediaBuffer: buffer,
           mimeType,
           defaultLocation,
@@ -583,7 +736,7 @@ export class TelegramService {
         const { buffer, filePath } = await this.downloadFile(largest.file_id);
         const mimeType = inferImageMimeFromPath(filePath, 'image/jpeg');
         const parsed = await geminiService.parseInput({
-          text: message.caption || '',
+          text: captionText,
           mediaBuffer: buffer,
           mimeType,
           defaultLocation,
@@ -592,21 +745,27 @@ export class TelegramService {
         return;
       }
 
-      const docImageMime = detectDocumentImageMime(message.document);
-      if (message.document && docImageMime) {
+      const docMedia = detectSupportedDocumentMedia(message.document);
+      if (message.document && docMedia) {
         void this.sendChatAction(chatId, 'typing');
         const { buffer, filePath } = await this.downloadFile(message.document.file_id);
-        const mimeType = inferImageMimeFromPath(filePath, docImageMime);
+        let mimeType = docMedia.mimeType;
+        if (docMedia.messageType === 'photo_document') {
+          mimeType = inferImageMimeFromPath(filePath, docMedia.mimeType);
+        } else if (docMedia.messageType === 'voice_document') {
+          mimeType = inferAudioMimeFromPath(filePath, docMedia.mimeType);
+        }
         const parsed = await geminiService.parseInput({
-          text: message.caption || '',
+          text: captionText,
           mediaBuffer: buffer,
           mimeType,
           defaultLocation,
         });
-        await this.saveAndConfirmTransactions(chatId, parsed, 'photo_document');
+        await this.saveAndConfirmTransactions(chatId, parsed, docMedia.messageType);
         return;
       }
 
+      const text = rawText || captionText;
       if (text) {
         void this.sendChatAction(chatId, 'typing');
         const parsed = await geminiService.parseInput({
@@ -639,9 +798,20 @@ export class TelegramService {
   }
 
   async recoverPendingWebhookUpdates(webhookUrl) {
+    if (this._recoveryPromise) {
+      return this._recoveryPromise;
+    }
+    this._recoveryPromise = this._recoverPendingWebhookUpdatesImpl(webhookUrl).finally(() => {
+      this._recoveryPromise = null;
+    });
+    return this._recoveryPromise;
+  }
+
+  async _recoverPendingWebhookUpdatesImpl(webhookUrl) {
     let info = null;
     try {
       info = await this.apiCall('getWebhookInfo');
+      this.lastWebhookCheckAt = new Date().toISOString();
     } catch (err) {
       console.warn('[Telegram] Could not inspect webhook info:', err.message);
       await this._setWebhookConfig(webhookUrl);
@@ -650,7 +820,12 @@ export class TelegramService {
 
     const pendingCount = Number(info?.pending_update_count || 0);
     if (pendingCount <= 0) {
-      await this._setWebhookConfig(webhookUrl);
+      this._lastObservedPendingCount = 0;
+      if (info?.url !== webhookUrl) {
+        await this._setWebhookConfig(webhookUrl);
+      } else {
+        await this._setWebhookConfig(webhookUrl);
+      }
       return 0;
     }
 
@@ -690,17 +865,53 @@ export class TelegramService {
       await this._setWebhookConfig(webhookUrl);
     }
 
+    this._lastObservedPendingCount = 0;
+    this.recoveredUpdatesCount += recovered.length;
+
     for (const upd of recovered) {
       void this.enqueueUpdate(upd);
     }
 
     if (recovered.length > 0) {
-      console.log(`[Telegram] Enqueued ${recovered.length} recovered update(s) after startup.`);
+      console.log(`[Telegram] Enqueued ${recovered.length} recovered update(s).`);
     }
     return recovered.length;
   }
 
-  async startWebhook(publicHttpsUrl, { schedulePostBootCheck = true } = {}) {
+  async checkWebhookHealth(webhookUrl = this.webhookUrl) {
+    if (this.mode !== 'webhook' || !webhookUrl) {
+      return { skipped: true, reason: 'not_in_webhook_mode' };
+    }
+    if (this._recoveryPromise) {
+      return { skipped: true, reason: 'recovery_in_progress' };
+    }
+
+    const info = await this.apiCall('getWebhookInfo');
+    this.lastWebhookCheckAt = new Date().toISOString();
+    const pending = Number(info?.pending_update_count || 0);
+    const urlMismatch = info?.url !== webhookUrl;
+    const hasWebhookError = Boolean(info?.last_error_date || info?.last_error_message);
+    const stuckAcrossChecks = pending > 0 && this._lastObservedPendingCount > 0;
+    this._lastObservedPendingCount = pending;
+
+    if (urlMismatch) {
+      console.warn(`[Telegram] Webhook URL drifted (${info?.url || 'empty'}), restoring ${webhookUrl}...`);
+      const recovered = await this.recoverPendingWebhookUpdates(webhookUrl);
+      return { ok: true, recovered, reason: 'url_mismatch' };
+    }
+
+    if (pending > 0 && (hasWebhookError || stuckAcrossChecks)) {
+      const recovered = await this.recoverPendingWebhookUpdates(webhookUrl);
+      return { ok: true, recovered, reason: hasWebhookError ? 'webhook_error_backoff' : 'pending_stuck' };
+    }
+
+    return { ok: true, recovered: 0, pending };
+  }
+
+  async startWebhook(
+    publicHttpsUrl,
+    { schedulePostBootCheck = true, watchdogIntervalMs = 2 * 60 * 1000 } = {}
+  ) {
     const cleanBase = publicHttpsUrl.replace(/\/+$/, '');
     const webhookUrl = `${cleanBase}/webhook/telegram`;
     await this.recoverPendingWebhookUpdates(webhookUrl);
@@ -709,24 +920,35 @@ export class TelegramService {
     this.pollingActive = false;
     console.log(`[Telegram] Webhook active: ${webhookUrl}`);
 
+    this._clearPostBootTimer();
+    this._clearWatchdogTimer();
+
     if (schedulePostBootCheck) {
-      this._clearPostBootTimer();
       this._postBootTimer = setTimeout(async () => {
         this._postBootTimer = null;
         if (this.mode !== 'webhook' || this.webhookUrl !== webhookUrl) return;
         try {
-          const info = await this.apiCall('getWebhookInfo');
-          const pending = Number(info?.pending_update_count || 0);
-          const recentErrAge = Date.now() / 1000 - Number(info?.last_error_date || 0);
-          if (pending > 0 && info?.last_error_date && recentErrAge < 120) {
-            await this.recoverPendingWebhookUpdates(webhookUrl);
-          }
+          await this.checkWebhookHealth(webhookUrl);
         } catch (err) {
           console.warn('[Telegram] Post-boot webhook check failed:', err.message);
         }
       }, 15000);
       if (typeof this._postBootTimer.unref === 'function') {
         this._postBootTimer.unref();
+      }
+
+      if (watchdogIntervalMs > 0) {
+        this._watchdogTimer = setInterval(async () => {
+          if (this.mode !== 'webhook' || this.webhookUrl !== webhookUrl) return;
+          try {
+            await this.checkWebhookHealth(webhookUrl);
+          } catch (err) {
+            console.warn('[Telegram] Periodic webhook watchdog failed:', err.message);
+          }
+        }, watchdogIntervalMs);
+        if (typeof this._watchdogTimer.unref === 'function') {
+          this._watchdogTimer.unref();
+        }
       }
     }
   }
@@ -790,6 +1012,7 @@ export class TelegramService {
   stop() {
     this.pollingActive = false;
     this._clearPostBootTimer();
+    this._clearWatchdogTimer();
   }
 }
 

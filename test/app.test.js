@@ -31,7 +31,11 @@ import { buildMonthlyExcelBuffer } from '../src/services/excelService.js';
 import { GeminiService, selectBestFlashModels } from '../src/services/geminiService.js';
 import { SchedulerService } from '../src/services/schedulerService.js';
 import { StorageService } from '../src/services/storageService.js';
-import { TelegramService, detectDocumentImageMime } from '../src/services/telegramService.js';
+import {
+  TelegramService,
+  detectDocumentImageMime,
+  detectSupportedDocumentMedia,
+} from '../src/services/telegramService.js';
 import { createApp } from '../src/server.js';
 
 test('dateUtils: isLastDayOfMonth handles 28, 29 (leap), 30, and 31 day months in Asia/Phnom_Penh', () => {
@@ -63,6 +67,7 @@ test('financeUtils: normalizes Khmer & English types, currencies ($ / ៛), amou
 
   assert.equal(normalizeAmount('$12.50'), 12.5);
   assert.equal(normalizeAmount('20,000 ៛'), 20000);
+  assert.equal(normalizeAmount('៥,០០០ ៛'), 5000);
 
   const sample = [
     normalizeTransactionRecord({
@@ -494,4 +499,164 @@ test('schedulerService: prevents duplicate monthly reports under concurrent cron
   assert.equal(resC.skipped, true);
 
   await fs.rm(tmpDir, { recursive: true, force: true });
+});
+
+test('geminiService: retries malformed/empty JSON inside fallback and rescues receipt images with full Flash model', async () => {
+  const modelCalls = [];
+  const mockClient = {
+    models: {
+      async list() {
+        return { async *[Symbol.asyncIterator]() {} };
+      },
+      async generateContent({ model }) {
+        modelCalls.push(model);
+        if (model === 'gemini-3.5-flash-lite') {
+          // Simulate truncated/empty JSON from lite model on first call, then empty extraction on second test
+          if (modelCalls.length === 1) {
+            return { text: '{"isTransaction": true, "transactions": [' };
+          }
+          return {
+            text: JSON.stringify({
+              isTransaction: false,
+              replyText: 'មើលមិនច្បាស់',
+              transactions: [],
+            }),
+          };
+        }
+        if (model === 'gemini-3.5-flash') {
+          return {
+            text: JSON.stringify({
+              isTransaction: true,
+              replyText: 'កាហ្វេ 5000៛',
+              transactions: [
+                {
+                  date: '2026-12-24 08:00',
+                  type: 'ចំណាយ',
+                  categories: 'Food & Drink (អាហារ)',
+                  amount: 5000,
+                  currency: '៛',
+                  description: 'កាហ្វេ KHQR',
+                  paymentMethod: 'ACLEDA',
+                  location: 'TEST COFFEE 2',
+                },
+              ],
+            }),
+          };
+        }
+        throw new Error('404 NOT_FOUND');
+      },
+    },
+  };
+
+  // 1) Malformed JSON automatically falls back from gemini-3.5-flash-lite -> gemini-3.5-flash
+  const svc1 = new GeminiService({
+    apiKey: 'test-key',
+    model: 'gemini-3.5-flash-lite',
+    client: mockClient,
+  });
+  const parsed1 = await svc1.parseInput({ text: 'កាហ្វេ 5000៛' });
+  assert.equal(parsed1.isTransaction, true);
+  assert.equal(parsed1.transactions[0].amount, 5000);
+
+  // 2) Receipt photo missed by lite model is rescued by full Flash model without failing
+  const svc2 = new GeminiService({
+    apiKey: 'test-key',
+    model: 'gemini-3.5-flash-lite',
+    client: mockClient,
+  });
+  const parsed2 = await svc2.parseInput({
+    mediaBuffer: Buffer.from('fake-jpeg-bytes'),
+    mimeType: 'image/jpeg',
+  });
+  assert.equal(parsed2.isTransaction, true);
+  assert.equal(parsed2.transactions[0].location, 'TEST COFFEE 2');
+});
+
+test('telegramService & schedulerService: supports PDF/audio docs, webhook health watchdog, and cloud keep-alive ping', async () => {
+  assert.deepEqual(
+    detectSupportedDocumentMedia({ mime_type: 'application/pdf', file_name: 'ABA_Slip.pdf' }),
+    { mimeType: 'application/pdf', messageType: 'pdf_document' }
+  );
+  assert.deepEqual(
+    detectSupportedDocumentMedia({ mime_type: 'application/octet-stream', file_name: 'voice.m4a' }),
+    { mimeType: 'audio/mp4', messageType: 'voice_document' }
+  );
+
+  // Webhook watchdog drains stuck pending updates when Telegram enters 502 error backoff
+  const tg = new TelegramService();
+  tg.mode = 'webhook';
+  tg.webhookUrl = 'https://khmer-finance-telegram-bot.onrender.com/webhook/telegram';
+
+  const recoveredTexts = [];
+  let drained = false;
+  tg.apiCall = async (method) => {
+    if (method === 'getWebhookInfo') {
+      return {
+        url: tg.webhookUrl,
+        pending_update_count: drained ? 0 : 1,
+        last_error_date: drained ? 0 : Math.floor(Date.now() / 1000) - 5,
+        last_error_message: drained ? '' : 'Wrong response from the webhook: 502 Bad Gateway',
+      };
+    }
+    if (method === 'deleteWebhook' || method === 'setWebhook') return true;
+    if (method === 'getUpdates') {
+      if (drained) return [];
+      drained = true;
+      return [{ update_id: 777, message: { chat: { id: 5947328123 }, text: 'បាយ 10000៛' } }];
+    }
+    throw new Error(`Unexpected method ${method}`);
+  };
+  tg.handleUpdate = async (u) => {
+    if (tg.isDuplicateUpdate(u)) return;
+    recoveredTexts.push(u.message.text);
+  };
+
+  const health = await tg.checkWebhookHealth();
+  await tg.waitForIdle();
+  assert.equal(health.recovered, 1);
+  assert.equal(tg.recoveredUpdatesCount, 1);
+  assert.deepEqual(recoveredTexts, ['បាយ 10000៛']);
+
+  // Keep-alive pings public cloud URL, flushes pending sheet records, and skips localhost
+  let pingedUrl = '';
+  let syncedPendingCalls = 0;
+  let webhookChecks = 0;
+
+  const localSched = new SchedulerService({
+    publicUrl: 'http://localhost:3000',
+    fetchImpl: async () => ({ ok: true, status: 200 }),
+  });
+  assert.equal((await localSched.runKeepAlivePing()).skipped, true);
+
+  const cloudSched = new SchedulerService({
+    publicUrl: 'https://khmer-finance-telegram-bot.onrender.com',
+    storage: {
+      async getAllTransactions() {
+        return [{ id: 'tx-1', syncedToSheet: false }];
+      },
+    },
+    sheets: {
+      async syncPending() {
+        syncedPendingCalls += 1;
+        return { syncedCount: 1 };
+      },
+    },
+    telegram: {
+      async checkWebhookHealth() {
+        webhookChecks += 1;
+        return { ok: true };
+      },
+    },
+    fetchImpl: async (url) => {
+      pingedUrl = url;
+      return { ok: true, status: 200 };
+    },
+  });
+
+  const pingRes = await cloudSched.runKeepAlivePing();
+  assert.equal(pingRes.ok, true);
+  assert.match(pingedUrl, /^https:\/\/khmer-finance-telegram-bot\.onrender\.com\/api\/health\?source=self-keepalive/);
+  assert.equal(syncedPendingCalls, 1);
+  assert.equal(webhookChecks, 1);
+  assert.equal(cloudSched.getKeepAliveStatus().pingCount, 1);
 });
